@@ -5,7 +5,10 @@ export function runBridge(origin, fast, bootstrap) {
   const lanes = new Map(), used = new Set();
   const lifetime = new AbortController();
   const rejected = Symbol();
-  const startMs = 12000, firstUpgradeMs = 5500, firstUploadMs = 5500, firstDataMs = 11000;
+  const startMs = 12000, firstUpgradeMs = 5500, firstUploadMs = 5500;
+  // Include TCP fallback + KWS dialing + the maximum learned response window.
+  // Worker-side failures still close ordinary silent upstreams after 5 seconds.
+  const firstDataMs = 14000;
   const fragment = /^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1];
   try { history.replaceState(null, '', location.pathname); } catch {}
   let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
