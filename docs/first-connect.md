@@ -57,3 +57,9 @@ Bridge 和 Worker 依据原生发送缓冲下降判断排队进度。已经建�
 ## GitHub Actions 复核
 
 在 `bababoyi6/nihao` 的独立分支 `codex/hello-ci-20261204` 测试最新候选。Ubuntu 和 Windows 各通过 134 项 Node、11 项 workerd 测试及发布包校验，Ubuntu 另通过 TCP/KWS 分片上传与 32 条并发 Lane 的字节完整性校验。测试快照提交为 `54c8ca07ffcfbedbc42fd959e44e1d52492a8159`，远程 `main` 经核对仍为原提交。 [GitHub Actions 日志](https://github.com/bababoyi6/nihao/actions/runs/47301633155)
+
+## 慢线路期限衔接
+
+后续复核发现，Bridge 的 11 秒兜底可能短于 TCP 750 ms、KWS 4.2 秒与慢线路最多 8 秒响应期限之和。可控时间用例在第 12.45 秒返回首批数据，旧值会先关闭连接。当前 Bridge 兜底调整为 14 秒，覆盖这段组合等待，Worker 的默认 5 秒静默期限及首包本地排队 5.5 秒期限继续生效。
+
+此次调整使已学到的正常慢线路可以用完 Worker 的响应期限。如果 Worker 关闭通知丢失，Bridge 最迟 14 秒退出。用例同时核对正常回包后空闲和业务数据只发送一次。
