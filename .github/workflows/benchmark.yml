@@ -1,0 +1,50 @@
+name: Transport benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Commit SHA or ref such as origin/main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASELINE_REF: ${{ inputs.baseline }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Compare first response, fragmented upload and concurrent relay
+        shell: bash
+        run: |
+          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          file="$RUNNER_TEMP/hello-benchmark-baseline.js"
+          git show "$baseline:telegram_webproxy.js" > "$file"
+          startup=()
+          transport=(--tcp)
+          if grep -q '^function createTCPEngine(' "$file"; then
+            startup+=(--tcp)
+            transport+=(--tcp-baseline)
+          fi
+          node scripts/build-source.mjs --check
+          node benchmarks/startup.mjs "${startup[@]}" "--against-file=$file"
+          if (( ${#startup[@]} )); then
+            node benchmarks/startup.mjs --recovery "--against-file=$file"
+          fi
+          node --expose-gc benchmarks/transport.mjs --sizes --concurrent --verify "${transport[@]}" \
+            '--only=分片媒体上传,32 Lane 混合传输,交互小包' "--against-file=$file"
