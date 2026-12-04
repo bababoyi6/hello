@@ -327,7 +327,7 @@ it('starts the complete reply window after blocked business data can be sent', a
   ws.bufferedAmount = 0;
   await vi.advanceTimersByTimeAsync(100);
   expect(ws.sent.at(-1)).toEqual(Buffer.from(upload));
-  await vi.advanceTimersByTimeAsync(10899);
+  await vi.advanceTimersByTimeAsync(13899);
   expect(b.globalCloses()).toBe(0);
   await vi.advanceTimersByTimeAsync(101);
   expect(b.globalCloses()).toBe(1);
@@ -378,7 +378,7 @@ it('preserves the first business marker when the Bridge compacts its queued fram
   expect(ws.sent.at(-1)).toEqual(Buffer.from(upload));
   await vi.advanceTimersByTimeAsync(8000);
   expect(b.globalCloses()).toBe(0);
-  await vi.advanceTimersByTimeAsync(3000);
+  await vi.advanceTimersByTimeAsync(6000);
   expect(b.globalCloses()).toBe(1);
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -475,7 +475,7 @@ it('escapes a silent first connection after business upload and ignores CREDIT a
   const upload = encodeFrame(2, 1, new Uint8Array(12)).buffer;
   b.send(upload);
   ws.onmessage({ data: window.buffer });
-  await vi.advanceTimersByTimeAsync(10999);
+  await vi.advanceTimersByTimeAsync(13999);
   expect(b.globalCloses()).toBe(0);
   await vi.advanceTimersByTimeAsync(1);
   expect(b.globalCloses()).toBe(1);
@@ -494,7 +494,7 @@ it('keeps a responsive initial lane idle and closes a silent sibling separately'
   for (const ws of b.sockets.values()) ws.open();
   for (const id of [1, 2]) b.send(encodeFrame(2, id, new Uint8Array(76)).buffer);
   const live = b.sockets.get(1);
-  await vi.advanceTimersByTimeAsync(10999);
+  await vi.advanceTimersByTimeAsync(13999);
   live.onmessage({ data: encodeFrame(2, 1, Uint8Array.of(1)).buffer });
   await vi.advanceTimersByTimeAsync(1);
   expect(b.localCloses()).toEqual([2]);
@@ -502,6 +502,29 @@ it('keeps a responsive initial lane idle and closes a silent sibling separately'
   await vi.advanceTimersByTimeAsync(3600000);
   expect(live.readyState).toBe(1);
   b.cleanup();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('allows the bounded dial and learned slow response windows to finish before the Bridge gives up', async () => {
+  const b = await bridgeFixture();
+  try {
+    b.open(1);
+    const ws = b.sockets.get(1);
+    ws.open();
+    const input = encodeFrame(2, 1, new Uint8Array(76));
+    b.send(input.buffer);
+    // TCP timeout, KWS total budget, then the maximum learned response wait.
+    await vi.advanceTimersByTimeAsync(750 + 4200 + 7500);
+    expect(b.globalCloses()).toBe(0);
+    const reply = encodeFrame(2, 1, Uint8Array.of(1)).buffer;
+    ws.onmessage({ data: reply });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(b.messages).toContain(reply);
+    expect(ws.sent.filter(data => data.equals(Buffer.from(input)))).toHaveLength(1);
+    expect(ws.readyState).toBe(1);
+  } finally {
+    b.cleanup();
+  }
   expect(vi.getTimerCount()).toBe(0);
 });
 
