@@ -431,8 +431,7 @@ function responseLimit(history, now) {
   const delay = history.confident(now) && history.successEWMA >= 0.75 ? history.delayEWMA : 0;
   return Math.min(FIRST_RESPONSE_MAX_MS, Math.max(FIRST_RESPONSE_MS, Math.ceil(delay * 3 + 750)));
 }
-let uploadedBytes = 0, releasedLanes = 0;
-let upstreamBytes = 0, forwardedBytes = 0;
+let releasedLanes = 0;
 let activeLanes = 0, queuedBytes = 0, peakQueuedBytes = 0, recordedIds = 0, nextSweep = 0;
 
 function getGroup(key, expires) {
@@ -493,18 +492,6 @@ function observeTiming(histogram, milliseconds) {
   let bucket = 0;
   while (bucket < timingBounds.length && milliseconds > timingBounds[bucket]) bucket++;
   if (histogram[bucket] < 0x7fffffff) histogram[bucket]++;
-}
-
-function timingSummary(histogram) {
-  const samples = histogram.reduce((sum, count) => sum + count, 0);
-  if (!samples) return '暂无样本';
-  const bound = quantile => {
-    const target = Math.ceil(samples * quantile);
-    let seen = 0, bucket = 0;
-    while ((seen += histogram[bucket]) < target) bucket++;
-    return bucket < timingBounds.length ? '≤ ' + timingBounds[bucket] : '> ' + timingBounds.at(-1);
-  };
-  return samples + ' 次，P50 ' + bound(0.5) + ' ms，P95 ' + bound(0.95) + ' ms';
 }
 
 function createWorker(dial = dialUpstream, directTCP = false) {
@@ -613,7 +600,12 @@ async function routePortal(request, env, url, host, password) {
     return probe ? unavailable() : loginResponse(method);
   }
   if (probe) return new Response(null, { status: 204, headers: noStore });
-  return portalResponse(host, cfg.secret, request, Boolean(search));
+  if (search) {
+    return new Response(null, {
+      status: 303, headers: { ...noStore, Location: adminPath, 'X-Robots-Tag': 'noindex, nofollow' },
+    });
+  }
+  return portalResponse(method, host, cfg.secret);
 }
 
 async function route(request, env, dial, directTCP) {
@@ -1823,7 +1815,7 @@ class Lane {
       if (this.directTCP) {
         this.firstDispatch = true;
         await this.writeTCP(peer, wire);
-        this.businessSent(wire.length);
+        this.businessSent();
         return;
       }
       let start = 0;
@@ -1833,7 +1825,7 @@ class Lane {
         // Each KWS message is a complete MTProto transport packet.
         this.firstDispatch = true;
         this.writeNative(peer, start === 0 && end === wire.length ? wire : wire.subarray(start, end));
-        this.businessSent(end - start);
+        this.businessSent();
         start = end;
       }
     } finally {
@@ -1841,8 +1833,7 @@ class Lane {
     }
   }
 
-  businessSent(size) {
-    uploadedBytes += size;
+  businessSent() {
     if (this.firstSentAt !== null || this.ended) return;
     this.firstSentAt = Date.now();
     this.responseMs ??= peerFeedback.get(this.peer)?.limit() ?? FIRST_RESPONSE_MS;
@@ -1941,7 +1932,6 @@ class Lane {
         if (this.firstSentAt !== null) this.finishResponse('success');
       }
       this.receivedUpstream += data.length;
-      upstreamBytes += data.length;
       if (!this.firstUpstream) {
         observeTiming(timings.firstUpstream, Date.now() - this.openedAt);
         this.firstUpstream = true;
@@ -1970,7 +1960,6 @@ class Lane {
   }
 
   recordForwarded(size) {
-    forwardedBytes += size;
     this.forwardedUpstream += size;
     if (this.responseAt !== null && this.forwardedUpstream > this.responseOffset && !this.businessForwarded) {
       this.businessForwarded = true;
@@ -2694,98 +2683,143 @@ function runBridge(origin, fast, bootstrap) {
 }
 
 const portalStyles = `
-:root{color-scheme:light dark;--bg:#faf9f6;--card:#fffefb;--muted-bg:#f2f0ea;--ink:#262923;--muted:#5e6359;--line:#d4d4c9;--accent:#20604e;--action:#245a48;--action-text:#fff;--danger:#962d27;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
-@media(prefers-color-scheme:dark){:root{--bg:#181b18;--card:#20251f;--muted-bg:#252a24;--ink:#e9e9df;--muted:#b8bcb0;--line:#4b544a;--accent:#9ad0b7;--action:#a4d2bb;--action-text:#152a20;--danger:#ffb3ac}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);padding:clamp(14px,4vw,48px)}
-main{max-width:43rem;margin:auto}
-main.sign-in{max-width:26rem;margin:clamp(0px,8vh,88px) auto}
-.toolbar,.actions{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
-.toolbar{justify-content:space-between;margin-bottom:clamp(24px,5vw,46px);border-bottom:1px solid var(--line)}
-.toolbar nav{display:flex;flex-wrap:wrap;gap:18px}
-.toolbar nav a{display:inline-flex;align-items:center;min-height:46px;border-bottom:2px solid transparent;text-decoration:none;color:var(--muted)}
-.toolbar [aria-current=page]{border-color:var(--accent);color:var(--ink);font-weight:650}
-.toolbar button{background:none;border-color:transparent;color:var(--muted);padding-inline:6px}
-h1,h2,p{margin:0 0 12px}
-h1{font-size:clamp(1.8rem,5vw,2.45rem);line-height:1.2;letter-spacing:-.025em}
-h2{font-size:1.12rem}
-.muted,.host{color:var(--muted)}
-.host{overflow-wrap:anywhere}
-.panel{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:clamp(16px,4vw,26px);margin:20px 0}
-button{display:inline-flex;min-height:44px;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-weight:600;padding:8px 14px;cursor:pointer}
-.primary{border-color:var(--action);background:var(--action);color:var(--action-text)}
-button:disabled{cursor:wait;opacity:.7}
-a,summary{color:var(--accent)}
-summary{cursor:pointer;font-weight:600;padding-block:6px}
-form{margin:0}
-.sign-in form{display:grid;gap:12px;margin:20px 0}
-.sign-in label{font-weight:650}
-input,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--muted-bg);color:var(--ink);font:inherit}
-textarea{min-height:5rem;margin-top:12px;resize:vertical;overflow-wrap:anywhere;font:14px/1.6 ui-monospace,Consolas,monospace}
-:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
-.disclosure{margin-top:16px}
-.feedback{margin:10px 0 0;color:var(--accent)}
-.feedback:empty{display:none}
-[role=alert]{color:var(--danger)}
-.connection-note{padding-top:14px;margin:18px 0 0;border-top:1px solid var(--line);color:var(--muted)}
-.metrics{border-top:1px solid var(--line);padding-top:8px}
-.metrics h2{margin-top:20px;padding-top:12px}
-.metrics p{color:var(--muted);margin-top:10px}
-.timings{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
-dl{margin:14px 0;display:grid;grid-template-columns:minmax(11rem,2fr) minmax(0,3fr);gap:8px 20px}
-dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-@media(max-width:550px){dl{grid-template-columns:1fr;gap:0}dd{margin-bottom:10px}.toolbar{margin-bottom:24px}}
+:root {
+  color-scheme: dark;
+  --canvas: #151517;
+  --surface: #222225;
+  --ink: #f2f2f5;
+  --muted: #b8b8c1;
+  --line: #3a3a40;
+  --field: #19191c;
+  --accent: #8fc3ff;
+  --accent-hover: #b0d5ff;
+  --on-accent: #11243a;
+  --danger: #ffaca5;
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: clamp(36px, 10vh, 106px) clamp(18px, 5vw, 54px) 44px;
+  background: var(--canvas);
+  color: var(--ink);
+}
+main { max-width: 50rem; margin-inline: auto; }
+h1, h2, p, form { margin: 0; }
+h1 { font-size: clamp(1.65rem, 4vw, 2.18rem); font-weight: 680; line-height: 1.22; letter-spacing: -.03em; }
+h2 { font-size: 1rem; font-weight: 600; line-height: 1.45; }
+a { color: var(--accent); }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+.identity { min-width: 0; }
+.host { margin-top: 5px; color: var(--muted); overflow-wrap: anywhere; }
+.settings, .sign-in-card { background: var(--surface); border-radius: 24px; }
+.settings {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1fr) minmax(0, 4.2fr);
+  gap: 22px;
+  padding: 25px clamp(18px, 4vw, 32px);
+}
+.proxy-heading { padding-top: 12px; }
+.link-field {
+  display: block;
+  padding: 12px 15px;
+  border-radius: 13px;
+  background: var(--field);
+  color: var(--ink);
+  font: .9375rem/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+.link-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.link-note, .host { font-size: .875rem; }
+.link-note { color: var(--muted); }
+.link-note[data-result] { color: var(--accent); }
+button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+button:hover { background-color: var(--field); }
+.primary { color: var(--on-accent); background: var(--accent); }
+.primary:hover { background: var(--accent-hover); }
+.logout { border-color: var(--line); color: var(--muted); }
+.sign-in { max-width: 24rem; margin-top: clamp(12px, 6vh, 52px); }
+.sign-in-card { padding: clamp(22px, 5vw, 33px); }
+.sign-in form { display: grid; gap: 9px; margin-top: 26px; }
+.sign-in h1 { font-size: 1.8rem; }
+.sign-in label { font-size: .9375rem; font-weight: 600; }
+.sign-in button { margin-top: 5px; }
+.home-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 14px; color: var(--muted); font-size: .875rem; text-underline-offset: 4px; }
+input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+}
+input[aria-invalid=true] { border-color: var(--danger); }
+[role=alert] { color: var(--danger); font-size: .875rem; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 600px) {
+  body { padding-top: 36px; }
+  .toolbar { margin-bottom: 19px; }
+  .settings, .sign-in-card { border-radius: 20px; }
+  .settings { grid-template-columns: 1fr; gap: 10px; padding-block: 18px; }
+  .proxy-heading { padding-top: 0; }
+  .link-field { padding-inline: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+}
 `;
 
 function portalLinkActions() {
   const link = document.getElementById('link');
-  const disclosure = document.getElementById('link-disclosure');
   const feedback = document.getElementById('feedback');
-  document.getElementById('launch').addEventListener('click', () => {
-    location.href = link.value;
-  });
   document.getElementById('copy').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(link.value);
+      await navigator.clipboard.writeText(link.textContent);
       feedback.textContent = '链接已复制';
     } catch {
-      disclosure.open = true;
       link.focus();
-      link.select();
+      const selection = window.getSelection();
+      if (!selection) {
+        feedback.textContent = '请选中链接后手动复制';
+        return;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      selection.removeAllRanges();
+      selection.addRange(range);
       feedback.textContent = '链接已选中，请手动复制';
+    } finally {
+      feedback.dataset.result = '';
     }
   });
   addEventListener('pagehide', event => {
-    disclosure.open = false;
     feedback.textContent = '';
-    if (event.persisted) link.value = link.defaultValue = '';
+    if (event.persisted) link.textContent = '';
   });
   addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
-  });
-}
-
-function portalCheckAccess() {
-  document.getElementById('probe').addEventListener('click', async event => {
-    const button = event.currentTarget;
-    const result = document.getElementById('probe-result');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    button.disabled = true;
-    result.textContent = '正在检查…';
-    try {
-      const response = await fetch('/admin?probe=1', {
-        method: 'HEAD', cache: 'no-store', credentials: 'same-origin',
-        mode: 'same-origin', redirect: 'error', signal: controller.signal,
-      });
-      result.textContent = response.status === 204 ? '这台设备可以访问站点。请回到 Telegram 查看代理状态。' :
-        '检查未通过。请重新登录后再试。';
-    } catch {
-      result.textContent = '暂时无法访问站点。网络恢复后可再试一次。';
-    } finally {
-      clearTimeout(timer);
-      button.disabled = false;
-    }
   });
 }
 
@@ -2813,17 +2847,16 @@ function bridgeResponse(host, boot, fast) {
   ].join('; '), permissions + ', clipboard-read=(), clipboard-write=()', { noIndex: true });
 }
 
-function portalDocument(method, title, content, { layout = '', script, connect = false, clipboard = false, status = 200 } = {}) {
+function portalDocument(method, title, content, { layout = '', script, clipboard = false, status = 200 } = {}) {
   const nonce = b64(random(18));
   const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " +
-    (connect ? "connect-src 'self'; " : '') +
     (script ? "script-src 'nonce-" + nonce + "'; " : '') + "style-src 'nonce-" + nonce + "'";
   const body = method === 'HEAD' ? null : `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} · 站点管理</title>
+<title>${title}</title>
 <style nonce="${nonce}">${portalStyles}</style>
 </head>
 <body>
@@ -2836,157 +2869,27 @@ ${script ? '<script nonce="' + nonce + '">(' + script.toString() + ')();</script
     { status, form: true });
 }
 
-function portalResponse(host, secret, request, diagnostics) {
-  const toolbar = `<header class="toolbar">
-  <nav aria-label="管理导航">
-    <a href="${adminPath}"${diagnostics ? '' : ' aria-current="page"'}>代理设置</a>
-    <a href="${adminPath}?diagnostics=1"${diagnostics ? ' aria-current="page"' : ''}>连接检查</a>
-  </nav>
-  <form action="${logoutPath}" method="post"><button type="submit">退出登录</button></form>
-</header>`;
-  if (diagnostics) {
-    const panel = `${toolbar}
-<h1>连接检查</h1>
-<p class="muted">如果 Telegram 一直显示「连接中」，先检查这台设备能否访问代理站点。</p>
-<section class="panel" aria-labelledby="device-check">
-  <h2 id="device-check">这台设备</h2>
-  <button type="button" id="probe">检查站点连接</button>
-  <p class="feedback" id="probe-result" role="status"></p>
-  <p class="connection-note">${portalConnectionNote()}</p>
-</section>
-${request.method === 'HEAD' ? '' : portalDiagnostics(request)}`;
-    return portalDocument(request.method, '连接检查', panel, { script: portalCheckAccess, connect: true });
-  }
-
+function portalResponse(method, host, secret) {
+  const title = 'TG WEB 代理';
   const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
-  const panel = `${toolbar}
-<h1>代理设置</h1>
-<p class="host">${host}</p>
-<section class="panel" aria-labelledby="proxy-link">
-  <h2 id="proxy-link">代理链接</h2>
-  <p class="muted">打开 Telegram，按提示添加并启用代理。请妥善保管此链接。</p>
-  <div class="actions">
-    <button class="primary" type="button" id="launch">打开 Telegram</button>
-    <button type="button" id="copy">复制链接</button>
+  const content = `<header class="toolbar">
+  <div class="identity">
+    <h1>${title}</h1>
+    <p class="host">${host}</p>
   </div>
-  <p class="feedback" id="feedback" role="status"></p>
-  <details class="disclosure" id="link-disclosure">
-    <summary>查看代理链接</summary>
-    <textarea id="link" aria-label="代理链接" readonly spellcheck="false" autocomplete="off">${link}</textarea>
-  </details>
+  <form action="${logoutPath}" method="post"><button class="logout" type="submit">退出登录</button></form>
+</header>
+<section class="settings" aria-labelledby="proxy-link">
+  <h2 class="proxy-heading" id="proxy-link">代理链接</h2>
+  <div>
+    <code class="link-field" id="link" tabindex="0" aria-labelledby="proxy-link">${link}</code>
+    <div class="link-actions">
+      <button class="primary" type="button" id="copy">一键复制</button>
+      <p class="link-note" id="feedback" role="status">请妥善保管此链接。</p>
+    </div>
+  </div>
 </section>`;
-  return portalDocument(request.method, '代理设置', panel, { script: portalLinkActions, clipboard: true });
-}
-
-function upstreamSummary() {
-  let rows = '';
-  for (const [index, stats] of upstreamStats.entries()) {
-    const finished = stats.connected + stats.failed;
-    if (!finished && !stats.cancelled && !stats.retries) continue;
-    const rate = finished ? Math.round(stats.connected * 100 / finished) + '%' : '暂无';
-    rows += '<dt>DC ' + (Math.floor(index / 2) + 1) + (index % 2 ? ' · 媒体' : ' · 通用') + '</dt><dd>' +
-      '成功 ' + stats.connected + ' / ' + finished + '（' + rate + '），取消 ' + stats.cancelled +
-      '，备用尝试 ' + stats.retries + '<br>' + timingSummary(stats.timing) +
-      '<br>拨号错误：超时 ' + stats.timeout + '，网络 ' + stats.network +
-      '，HTTP ' + stats.http + '，协议 ' + stats.protocol +
-      routeHistorySummary('官方主端点', kwsRouter.paths[index][0]) +
-      routeHistorySummary('官方备用端点', kwsRouter.paths[index][1]) + '</dd>';
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无 KWS 拨号样本。</p>';
-}
-
-function tcpSummary() {
-  let rows = '';
-  for (const [index, stats] of tcpStats.entries()) {
-    const finished = stats.connected + stats.failed;
-    if (!finished && !stats.cooldown) continue;
-    rows += '<dt>DC ' + (index + 1) + '</dt><dd>建连 ' + stats.connected + ' / ' + finished +
-      '，超时 ' + stats.timeout + '，冷却回退 ' + stats.cooldown +
-      '<br>' + timingSummary(stats.timing) + routeHistorySummary('TCP', tcpRoutes[index]) + '</dd>';
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无 TCP 拨号样本。</p>';
-}
-
-function routeHistorySummary(label, route) {
-  const time = Date.now();
-  const line = (phase, history) => {
-    const stats = history.summary(time);
-    if (!stats) return '<br>' + label + ' ' + phase + ' · 暂无近期样本';
-    const delay = stats.delay === null ? '暂无' : Math.round(stats.delay) + ' ms';
-    const percentiles = stats.p50 === null ? '暂无' : stats.p50 + ' / ' + stats.p95 + ' ms';
-    return '<br>' + label + ' ' + phase + ' · 成功 ' + stats.successful + ' / ' + stats.count +
-      '，超时 ' + stats.timeouts + '，成功率 EWMA ' + Math.round(stats.success * 100) + '%' +
-      '，耗时 EWMA ' + delay + '，P50 / P95 ' + percentiles;
-  };
-  return line('拨号', route.dial) + line('首响应', route.response);
-}
-
-function businessResponseSummary() {
-  let rows = '';
-  for (const [index, routes] of responseStats.entries()) {
-    for (const [type, stats] of routes.entries()) {
-      const total = stats.success + stats.failed + stats.timeout;
-      if (!total) continue;
-      rows += '<dt>DC ' + (Math.floor(index / 2) + 1) + (index % 2 ? ' · 媒体' : ' · 普通') +
-        (type ? ' · KWS' : ' · TCP') + '</dt><dd>收到响应 ' + stats.success + ' / ' + total +
-        '，超时 ' + stats.timeout + '，提前断开 ' + stats.failed +
-        '<br>' + timingSummary(stats.timing) + '</dd>';
-    }
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无首响应样本。</p>';
-}
-
-function portalConnectionNote() {
-  let attempted = false;
-  for (const group of responseStats) {
-    for (const route of group) {
-      if (route.success) return '本站已有连接收到过 Telegram 的回应。';
-      attempted ||= Boolean(route.failed || route.timeout);
-    }
-  }
-  return attempted ? '本站有连接请求，暂未收到 Telegram 的回应。' : '本站暂未记录到 Telegram 回应。';
-}
-
-function portalDiagnostics(request) {
-  const colo = request.cf?.colo ?? '';
-  const incoming = /^[A-Z]{3}$/.test(colo) ? colo : '未提供';
-  const rtt = clientRtt(request);
-  const pageRtt = Number.isFinite(rtt) && rtt >= 0 ? rtt + ' ms' : '未提供';
-
-  return '<details class="metrics"><summary>详细记录</summary><h2>当前实例诊断</h2>' +
-    '<p>机房和 RTT 来自本次管理页请求的 Cloudflare 元数据，反映该请求的接入位置与往返耗时。</p><dl>' +
-    '<dt>接入机房（colo）</dt><dd>' + incoming + '</dd>' +
-    '<dt>客户端到 Cloudflare RTT</dt><dd>' + pageRtt + '</dd></dl>' +
-    '<details class="timings"><summary>连接时序与流控</summary>' +
-    '<p>百分位数按时间区间统计。业务响应从首包交给上游传输后计时。</p><dl>' +
-    '<dt>Bridge 配置与密钥准备</dt><dd>' + timingSummary(timings.bridgeConfig) + '</dd>' +
-    '<dt>成功签发 Bridge 页面</dt><dd>' + timingSummary(timings.bridgePage) + '</dd>' +
-    '<dt>代理升级请求的入口 RTT</dt><dd>' + timingSummary(timings.client) + '</dd>' +
-    '<dt>客户端 WebSocket 升级成功</dt><dd>' + timingSummary(timings.upgrade) + '</dd>' +
-    '<dt>升级后收齐 64 字节头部</dt><dd>' + timingSummary(timings.clientHead) + '</dd>' +
-    '<dt>升级后开始上游拨号</dt><dd>' + timingSummary(timings.dialStart) + '</dd>' +
-    '<dt>Telegram TCP 建连成功</dt><dd>' + timingSummary(timings.tcp) + '</dd>' +
-    '<dt>Telegram KWS 握手成功</dt><dd>' + timingSummary(timings.kws) + '</dd>' +
-    '<dt>升级后送出上游初始化头部</dt><dd>' + timingSummary(timings.upstreamHeader) + '</dd>' +
-    '<dt>升级后送出首份业务数据</dt><dd>' + timingSummary(timings.firstBusiness) + '</dd>' +
-    '<dt>发送首包至收到业务响应</dt><dd>' + timingSummary(timings.businessResponse) + '</dd>' +
-    '<dt>升级后首次业务响应转发</dt><dd>' + timingSummary(timings.businessForwarded) + '</dd>' +
-    '<dt>升级后收到首批上游数据</dt><dd>' + timingSummary(timings.firstUpstream) + '</dd>' +
-    '<dt>升级后转发首批数据</dt><dd>' + timingSummary(timings.firstForwarded) + '</dd>' +
-    '<dt>等待客户端接收额度</dt><dd>' + timingSummary(timings.downCredit) + '</dd>' +
-    '<dt>等待 WebSocket 发送缓冲</dt><dd>' + timingSummary(timings.downSocket) + '</dd>' +
-    '<dt>上游接收 / 已转发</dt><dd>' + upstreamBytes + ' / ' + forwardedBytes + ' 字节</dd></dl></details>' +
-    '<h2>业务首响应</h2>' + businessResponseSummary() +
-    '<h2>普通 DC · TCP</h2>' + tcpSummary() +
-    '<h2>Telegram KWS</h2><p>成功率按已完成的 KWS 拨号计算。取消单列，失败原因按实际尝试计数。</p>' + upstreamSummary() +
-    '<h2>资源与故障</h2><dl>' +
-    Object.entries(counters).sort(([a], [b]) => a.localeCompare(b))
-      .map(([kind, value]) => '<dt>' + kind + '</dt><dd>' + value + '</dd>').join('') +
-    '<dt>活动 / 已释放连接</dt><dd>' + activeLanes + ' / ' + releasedLanes + '</dd>' +
-    '<dt>已发送上行字节</dt><dd>' + uploadedBytes + '</dd>' +
-    '<dt>进行中的拨号</dt><dd>' + pendingDials + ' / ' + MAX_PENDING_DIALS + '</dd>' +
-    '<dt>应用缓冲当前 / 峰值</dt><dd>' + queuedBytes + ' / ' + peakQueuedBytes + ' 字节</dd></dl>' +
-    '<p>应用缓冲基于代码记账，运行时原生缓冲仅在接口提供读数时可见。</p></details>';
+  return portalDocument(method, title, content, { script: portalLinkActions, clipboard: true });
 }
 
 function publicHomeResponse(method) {
@@ -2998,14 +2901,16 @@ Commercial support is available at <a href="https://nginx.com/">nginx.com</a>.</
 }
 
 function loginResponse(method, error = '', status = 200) {
-  return portalDocument(method, '登录', `<section class="panel"><h1>站点管理</h1>
-<form action="${adminPath}" method="post">
-  <label for="password">访问密码</label>
-  <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password">
-  <button class="primary" type="submit">登录</button>
-</form>
-${error ? '<p role="alert">' + error + '</p>' : ''}
-<p><a href="/">返回首页</a></p></section>`, { status, layout: 'sign-in' });
+  return portalDocument(method, '登录', `<section class="sign-in-card" aria-labelledby="sign-in-title">
+  <h1 id="sign-in-title">登录</h1>
+  <form action="${adminPath}" method="post">
+    <label for="password">访问密码</label>
+    <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password"${error ? ' aria-describedby="login-error"' : ''}${status === 401 ? ' aria-invalid="true"' : ''}>
+    ${error ? '<p id="login-error" role="alert">' + error + '</p>' : ''}
+    <button class="primary" type="submit">登录</button>
+  </form>
+  <a class="home-link" href="/">返回首页</a>
+</section>`, { status, layout: 'sign-in' });
 }
 
 function publicPage(method, title, content, form = false, status = 200) {

@@ -1,95 +1,140 @@
 export const portalStyles = `
-:root{color-scheme:light dark;--bg:#faf9f6;--card:#fffefb;--muted-bg:#f2f0ea;--ink:#262923;--muted:#5e6359;--line:#d4d4c9;--accent:#20604e;--action:#245a48;--action-text:#fff;--danger:#962d27;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
-@media(prefers-color-scheme:dark){:root{--bg:#181b18;--card:#20251f;--muted-bg:#252a24;--ink:#e9e9df;--muted:#b8bcb0;--line:#4b544a;--accent:#9ad0b7;--action:#a4d2bb;--action-text:#152a20;--danger:#ffb3ac}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);padding:clamp(14px,4vw,48px)}
-main{max-width:43rem;margin:auto}
-main.sign-in{max-width:26rem;margin:clamp(0px,8vh,88px) auto}
-.toolbar,.actions{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}
-.toolbar{justify-content:space-between;margin-bottom:clamp(24px,5vw,46px);border-bottom:1px solid var(--line)}
-.toolbar nav{display:flex;flex-wrap:wrap;gap:18px}
-.toolbar nav a{display:inline-flex;align-items:center;min-height:46px;border-bottom:2px solid transparent;text-decoration:none;color:var(--muted)}
-.toolbar [aria-current=page]{border-color:var(--accent);color:var(--ink);font-weight:650}
-.toolbar button{background:none;border-color:transparent;color:var(--muted);padding-inline:6px}
-h1,h2,p{margin:0 0 12px}
-h1{font-size:clamp(1.8rem,5vw,2.45rem);line-height:1.2;letter-spacing:-.025em}
-h2{font-size:1.12rem}
-.muted,.host{color:var(--muted)}
-.host{overflow-wrap:anywhere}
-.panel{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:clamp(16px,4vw,26px);margin:20px 0}
-button{display:inline-flex;min-height:44px;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-weight:600;padding:8px 14px;cursor:pointer}
-.primary{border-color:var(--action);background:var(--action);color:var(--action-text)}
-button:disabled{cursor:wait;opacity:.7}
-a,summary{color:var(--accent)}
-summary{cursor:pointer;font-weight:600;padding-block:6px}
-form{margin:0}
-.sign-in form{display:grid;gap:12px;margin:20px 0}
-.sign-in label{font-weight:650}
-input,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--muted-bg);color:var(--ink);font:inherit}
-textarea{min-height:5rem;margin-top:12px;resize:vertical;overflow-wrap:anywhere;font:14px/1.6 ui-monospace,Consolas,monospace}
-:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
-.disclosure{margin-top:16px}
-.feedback{margin:10px 0 0;color:var(--accent)}
-.feedback:empty{display:none}
-[role=alert]{color:var(--danger)}
-.connection-note{padding-top:14px;margin:18px 0 0;border-top:1px solid var(--line);color:var(--muted)}
-.metrics{border-top:1px solid var(--line);padding-top:8px}
-.metrics h2{margin-top:20px;padding-top:12px}
-.metrics p{color:var(--muted);margin-top:10px}
-.timings{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
-dl{margin:14px 0;display:grid;grid-template-columns:minmax(11rem,2fr) minmax(0,3fr);gap:8px 20px}
-dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-@media(max-width:550px){dl{grid-template-columns:1fr;gap:0}dd{margin-bottom:10px}.toolbar{margin-bottom:24px}}
+:root {
+  color-scheme: dark;
+  --canvas: #151517;
+  --surface: #222225;
+  --ink: #f2f2f5;
+  --muted: #b8b8c1;
+  --line: #3a3a40;
+  --field: #19191c;
+  --accent: #8fc3ff;
+  --accent-hover: #b0d5ff;
+  --on-accent: #11243a;
+  --danger: #ffaca5;
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: clamp(36px, 10vh, 106px) clamp(18px, 5vw, 54px) 44px;
+  background: var(--canvas);
+  color: var(--ink);
+}
+main { max-width: 50rem; margin-inline: auto; }
+h1, h2, p, form { margin: 0; }
+h1 { font-size: clamp(1.65rem, 4vw, 2.18rem); font-weight: 680; line-height: 1.22; letter-spacing: -.03em; }
+h2 { font-size: 1rem; font-weight: 600; line-height: 1.45; }
+a { color: var(--accent); }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+.identity { min-width: 0; }
+.host { margin-top: 5px; color: var(--muted); overflow-wrap: anywhere; }
+.settings, .sign-in-card { background: var(--surface); border-radius: 24px; }
+.settings {
+  display: grid;
+  grid-template-columns: minmax(7rem, 1fr) minmax(0, 4.2fr);
+  gap: 22px;
+  padding: 25px clamp(18px, 4vw, 32px);
+}
+.proxy-heading { padding-top: 12px; }
+.link-field {
+  display: block;
+  padding: 12px 15px;
+  border-radius: 13px;
+  background: var(--field);
+  color: var(--ink);
+  font: .9375rem/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: text;
+  cursor: text;
+}
+.link-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+.link-note, .host { font-size: .875rem; }
+.link-note { color: var(--muted); }
+.link-note[data-result] { color: var(--accent); }
+button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: .875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+button:hover { background-color: var(--field); }
+.primary { color: var(--on-accent); background: var(--accent); }
+.primary:hover { background: var(--accent-hover); }
+.logout { border-color: var(--line); color: var(--muted); }
+.sign-in { max-width: 24rem; margin-top: clamp(12px, 6vh, 52px); }
+.sign-in-card { padding: clamp(22px, 5vw, 33px); }
+.sign-in form { display: grid; gap: 9px; margin-top: 26px; }
+.sign-in h1 { font-size: 1.8rem; }
+.sign-in label { font-size: .9375rem; font-weight: 600; }
+.sign-in button { margin-top: 5px; }
+.home-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 14px; color: var(--muted); font-size: .875rem; text-underline-offset: 4px; }
+input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+}
+input[aria-invalid=true] { border-color: var(--danger); }
+[role=alert] { color: var(--danger); font-size: .875rem; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 600px) {
+  body { padding-top: 36px; }
+  .toolbar { margin-bottom: 19px; }
+  .settings, .sign-in-card { border-radius: 20px; }
+  .settings { grid-template-columns: 1fr; gap: 10px; padding-block: 18px; }
+  .proxy-heading { padding-top: 0; }
+  .link-field { padding-inline: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+}
 `;
 
 export function portalLinkActions() {
   const link = document.getElementById('link');
-  const disclosure = document.getElementById('link-disclosure');
   const feedback = document.getElementById('feedback');
-  document.getElementById('launch').addEventListener('click', () => {
-    location.href = link.value;
-  });
   document.getElementById('copy').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(link.value);
+      await navigator.clipboard.writeText(link.textContent);
       feedback.textContent = '链接已复制';
     } catch {
-      disclosure.open = true;
       link.focus();
-      link.select();
+      const selection = window.getSelection();
+      if (!selection) {
+        feedback.textContent = '请选中链接后手动复制';
+        return;
+      }
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      selection.removeAllRanges();
+      selection.addRange(range);
       feedback.textContent = '链接已选中，请手动复制';
+    } finally {
+      feedback.dataset.result = '';
     }
   });
   addEventListener('pagehide', event => {
-    disclosure.open = false;
     feedback.textContent = '';
-    if (event.persisted) link.value = link.defaultValue = '';
+    if (event.persisted) link.textContent = '';
   });
   addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
-  });
-}
-
-export function portalCheckAccess() {
-  document.getElementById('probe').addEventListener('click', async event => {
-    const button = event.currentTarget;
-    const result = document.getElementById('probe-result');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    button.disabled = true;
-    result.textContent = '正在检查…';
-    try {
-      const response = await fetch('/admin?probe=1', {
-        method: 'HEAD', cache: 'no-store', credentials: 'same-origin',
-        mode: 'same-origin', redirect: 'error', signal: controller.signal,
-      });
-      result.textContent = response.status === 204 ? '这台设备可以访问站点。请回到 Telegram 查看代理状态。' :
-        '检查未通过。请重新登录后再试。';
-    } catch {
-      result.textContent = '暂时无法访问站点。网络恢复后可再试一次。';
-    } finally {
-      clearTimeout(timer);
-      button.disabled = false;
-    }
   });
 }
