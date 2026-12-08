@@ -67,7 +67,7 @@ jobs:
           npm ci
           node scripts/build-release.mjs
       - name: Compare startup and representative transfer workloads
-        if: inputs.release && !inputs.memory_check
+        if: inputs.release
         shell: bash
         run: |
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
@@ -97,8 +97,10 @@ jobs:
           release=dist/release/telegram_webproxy.js
           file="$RUNNER_TEMP/hello-benchmark-baseline.js"
           if [[ "$COMPARE_WORKER_NAMES" == true ]]; then
+            cp "$release" "$RUNNER_TEMP/hello-preserved.js"
+            node scripts/build-release.mjs --mangle-worker-names
             cp "$release" "$file"
-            node scripts/build-release.mjs --preserve-worker-names
+            cp "$RUNNER_TEMP/hello-preserved.js" "$release"
           else
             baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
             git show "$baseline:telegram_webproxy.js" > "$file"
