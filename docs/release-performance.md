@@ -46,6 +46,8 @@ SHA-256 为 `2473109bffd8454664adaf76674e2d55821debb967e856ea9ed969ba8b947138`�
 
 用例覆盖只配置 `p` 的安装、旧代理链接和密钥向量、登录 Cookie、Origin、CSP、快速和常规票据、续期和撤销、独立 AES-CTR、WebSocket 双向转发、本机 TCP 流、背压、取消和清理。两个浏览器脚本均从实际 HTML 提取，在隔离上下文中执行。
 
+GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 Windows 回归。两台机器各自对可读版和实际单行发布 JS 执行了回归，两套都通过了 135 项 Node 测试和 11 项 workerd 测试。两台机器构建出的发布件 SHA-256 与本机一致。 [GitHub 回归记录](https://github.com/bababoyi6/hello/actions/runs/48009726192)
+
 ## 最终发布版性能
 
 首次连接每侧 40 轮，所有场景成功。以下为本地 P50 / P95 毫秒，从可读版到发布版。
@@ -192,3 +194,19 @@ SHA-256 为 `2473109bffd8454664adaf76674e2d55821debb967e856ea9ed969ba8b947138`�
 性能记录来自本机 Node 的合成流量。Workerd 验证了实际 Worker 运行时的功能，测试使用合成对端和本机 TCP。Cloudflare 公网、Windows/iPhone/Android 的真实 Telegram 客户端，以及中国大陆电信、联通和移动线路列为待验收。公网速度、移动切网表现与生产边缘 CPU 需在相应环境中实测。
 
 原始基线、源码对照、初稿发布对照、加样复测和同文件对照均在 `dist/deep-baseline/`。最终命令的完整输出保存在 `dist/deep-baseline/final-release-build.log`，各工作负载原始结果在 `dist/release-benchmarks/`。
+
+## GitHub Linux 对比当前 main
+
+基线为 GitHub `main` 的 `a57b3c5`，候选为经过 Windows、Ubuntu 和本机独立构建核对的部署文件。GitHub 使用独立测试分支和合成上游。首连每场景 40 次，吞吐各测 15 轮，1 KiB 和 32 Lane 另跑了同文件对照。 [GitHub 性能记录](https://github.com/bababoyi6/hello/actions/runs/48009736351)
+
+| 场景 | main → 单行发布版 |
+| --- | --- |
+| KWS 冷模块加载 P50、P95 | 7.303 → 4.393 ms、9.422 → 5.679 ms |
+| KWS 冷首转发 P50、P95 | 10.200 → 9.329 ms、11.830 → 11.898 ms |
+| TCP 冷首转发 P50、P95 | 10.602 → 9.083 ms、12.096 → 9.897 ms |
+| 32 Lane KWS 吞吐、批次 P95 | 163.193 → 166.795 MiB/s、19.648 → 19.236 ms |
+| 32 Lane TCP 吞吐、批次 P95 | 150.839 → 158.232 MiB/s、18.660 → 17.650 ms |
+| KWS 持续下载、上传吞吐 | 245.378 → 247.201 MiB/s、359.123 → 367.875 MiB/s |
+| TCP 持续下载、上传吞吐 | 237.577 → 244.620 MiB/s、362.013 → 360.974 MiB/s |
+
+1 KiB TCP 下载吞吐下降 2.97%，同一份旧文件对照本身的吞吐变动为 4.53%。短批次 32 Lane KWS 的 `ArrayBuffer` 采样峰值在新版高 48.6%，同文件对照高 53.5%。两版长跑应用层缓冲记账峰值都是 6,438,784 字节，最终 Lane 和记账缓冲都为零。120 秒内核对 6,058,340,352 → 6,253,977,600 字节，累计进程 CPU 为 70,041.876 → 59,327.960 ms，进程 RSS 峰值为 167,440,384 → 181,940,224 字节（+8.7%）。这项 RSS 差异触发了等流量、正反顺序的专项复测。
