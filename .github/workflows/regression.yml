@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_source_candidate:
+        description: Apply and test the experimental source patches
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,10 +39,18 @@ jobs:
       - run: node --check telegram_webproxy.js
       - run: npm test
       - run: npm run test:runtime
-      - run: node scripts/build-release.mjs
       - name: Verify the downloadable JS matches the build
-        run: node -e "const fs = require('node:fs'); if (!fs.readFileSync('release/telegram_webproxy.js').equals(fs.readFileSync('dist/release/telegram_webproxy.js'))) throw new Error('Update release/telegram_webproxy.js with the freshly built JS')"
+        run: node scripts/build-release.mjs --check
       - run: node scripts/test-release.mjs
+      - run: node experiments/isolate-boundary.mjs
       - name: Verify bulk and concurrent transfers
         if: runner.os == 'Linux' && github.event_name != 'workflow_dispatch'
         run: node --expose-gc benchmarks/transport.mjs --quick --sizes --concurrent --verify --tcp --candidate=dist/release/telegram_webproxy.js '--only=分片媒体上传,32 Lane 混合传输'
+      - name: Test the experimental source candidate
+        if: inputs.test_source_candidate
+        shell: bash
+        run: |
+          git apply experiments/source-performance.patch experiments/source-cleanup.patch
+          node scripts/build-source.mjs
+          node scripts/build-release.mjs
+          node scripts/test-release.mjs

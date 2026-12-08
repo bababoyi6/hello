@@ -6,9 +6,11 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = new URL('../', import.meta.url);
-const js = readFileSync(new URL('dist/release/telegram_webproxy.js', root));
+const artifact = process.argv.find(arg => arg.startsWith('--artifact='))?.slice(11);
+const js = readFileSync(artifact ?? new URL('dist/release/telegram_webproxy.js', root));
 assert.ok(js.length && !/[\r\n\u2028\u2029]/.test(js.toString()));
 
+mkdirSync(new URL('dist/', root), { recursive: true });
 const dist = realpathSync(new URL('dist/', root));
 const staging = mkdtempSync(join(dist, 'test-release-'));
 const require = createRequire(import.meta.url);

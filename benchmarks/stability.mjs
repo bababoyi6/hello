@@ -10,11 +10,13 @@ const size = Number(flag('lanes') ?? 32);
 const seconds = Number(flag('seconds') ?? 60);
 const passOption = flag('passes');
 const passes = passOption === undefined ? null : Number(passOption);
+const sampleEvery = Number(flag('sample-seconds') ?? 0) * 1000;
 const fragmentedMedia = process.argv.includes('--fragmented-media');
-assert.ok(Number.isInteger(size) && size >= 2 && size <= 64);
-assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 1800);
+assert.ok(Number.isInteger(size) && size >= 2 && size <= 128);
+assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 86400);
 assert.ok(passes === null || Number.isInteger(passes) && passes >= 1 && passes <= 30000);
 assert.ok(passes === null || flag('seconds') === undefined, 'Use either --passes or --seconds');
+assert.ok(Number.isSafeInteger(sampleEvery) && (sampleEvery === 0 || sampleEvery >= 1000));
 
 const groups = [syntheticGroup(), syntheticGroup()];
 for (const group of groups) group.active = 0;
@@ -24,6 +26,7 @@ const initialMemory = process.memoryUsage();
 let peakRSS = initialMemory.rss;
 let peakArrayBuffers = initialMemory.arrayBuffers;
 let peakHeap = initialMemory.heapUsed;
+let peakExternal = initialMemory.external;
 const cpuStart = process.cpuUsage();
 const started = performance.now();
 
@@ -132,12 +135,19 @@ try {
   for (let i = 0; i < size; i++) jobs.push(await open(i));
   const recycleEvery = passes === null ? 5000 : 80;
   let nextRecycle = passes === null ? started + recycleEvery : recycleEvery;
+  let nextSample = sampleEvery;
   for (let pass = 0; passes === null ? performance.now() - started < seconds * 1000 : pass < passes; pass++) {
     await Promise.all(jobs.map(lane => lane.transfer(pass)));
     const memory = process.memoryUsage();
     peakRSS = Math.max(peakRSS, memory.rss);
     peakArrayBuffers = Math.max(peakArrayBuffers, memory.arrayBuffers);
     peakHeap = Math.max(peakHeap, memory.heapUsed);
+    peakExternal = Math.max(peakExternal, memory.external);
+    const elapsedMs = Math.round(performance.now() - started);
+    if (sampleEvery && elapsedMs >= nextSample) {
+      console.log(JSON.stringify({ elapsedMs, verifiedBytes, recycled, memory, peakBuffered }));
+      nextSample += sampleEvery;
+    }
     if ((passes === null ? performance.now() : pass + 1) >= nextRecycle) {
       const index = recycled % size;
       await jobs[index].close();
@@ -149,21 +159,25 @@ try {
   }
 } finally {
   await Promise.all(jobs.map(lane => lane.close()));
+  jobs.length = 0;
 }
 assert.ok(groups.every(group => !group.bytes && !group.active));
 if (passes !== null) assert.equal(transactions, passes * size);
 const durationMs = Math.round(performance.now() - started);
 const cpu = process.cpuUsage(cpuStart);
 let memoryAfterGC;
-if (passes !== null && globalThis.gc) {
+if (globalThis.gc) {
   globalThis.gc();
-  const { rss, arrayBuffers, heapUsed } = process.memoryUsage();
-  memoryAfterGC = { rss, arrayBuffers, heapUsed };
+  await wait(0);
+  globalThis.gc();
+  memoryAfterGC = process.memoryUsage();
 }
 console.log(JSON.stringify({
   reference: baseline?.id ?? 'working-copy', lanes: size, durationMs, passes,
   transactions, verifiedBytes, recycled, fragmentedMedia,
   peakBufferedBytes: peakBuffered, peakRSSBytes: peakRSS, peakArrayBufferBytes: peakArrayBuffers,
-  peakHeapBytes: peakHeap, memoryAfterGC, cpuMs: (cpu.user + cpu.system) / 1000,
+  peakHeapBytes: peakHeap, peakExternalBytes: peakExternal, initialMemory, memoryAfterGC,
+  processMaxRSSBytes: process.resourceUsage().maxRSS * 1024,
+  cpuMs: (cpu.user + cpu.system) / 1000,
   finalActiveLanes: 0, finalBufferedBytes: 0,
 }));

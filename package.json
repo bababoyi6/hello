@@ -19,7 +19,7 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.4",
     "acorn": "8.16.0",
-    "terser": "5.46.1",
+    "terser": "5.51.4",
     "vitest": "4.1.12"
   }
 }
