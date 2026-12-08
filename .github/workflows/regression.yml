@@ -6,8 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      test_source_candidate:
-        description: Apply and test the experimental source patches
+      compare_candidate:
+        description: Compare the single-file candidate with the published V0 on Ubuntu
         type: boolean
         default: false
 
@@ -39,18 +39,29 @@ jobs:
       - run: node --check telegram_webproxy.js
       - run: npm test
       - run: npm run test:runtime
-      - name: Verify the downloadable JS matches the build
-        run: node scripts/build-release.mjs --check
+      - name: Verify the published snapshot and rebuild the single-file candidate
+        run: |
+          node --input-type=module -e "import {createHash} from 'node:crypto'; import {readFileSync} from 'node:fs'; if (createHash('sha256').update(readFileSync('release/telegram_webproxy.js')).digest('hex') !== '6b7f6a85b900cccc6aaef11e2b00f29113f89c90b7412af5ab8f8de2a250d416') throw Error('Published V0 differs from its fixed snapshot');"
+          node scripts/build-release.mjs
+          node scripts/build-release.mjs --check=dist/release/telegram_webproxy.js
       - run: node scripts/test-release.mjs
       - run: node experiments/isolate-boundary.mjs
       - name: Verify bulk and concurrent transfers
         if: runner.os == 'Linux' && github.event_name != 'workflow_dispatch'
         run: node --expose-gc benchmarks/transport.mjs --quick --sizes --concurrent --verify --tcp --candidate=dist/release/telegram_webproxy.js '--only=分片媒体上传,32 Lane 混合传输'
-      - name: Test the experimental source candidate
-        if: inputs.test_source_candidate
+      - name: Compare the published baseline and candidate
+        if: runner.os == 'Linux' && inputs.compare_candidate
         shell: bash
         run: |
-          git apply experiments/source-performance.patch experiments/source-cleanup.patch
-          node scripts/build-source.mjs
-          node scripts/build-release.mjs
-          node scripts/test-release.mjs
+          baseline=d002c5faa5497578bfdce2b41adb7b6e0d0ecfa0
+          git fetch --no-tags --depth=1 origin "$baseline"
+          file="$RUNNER_TEMP/hello-v0.js"
+          git show "$baseline:release/telegram_webproxy.js" > "$file"
+          echo "6b7f6a85b900cccc6aaef11e2b00f29113f89c90b7412af5ab8f8de2a250d416  $file" | sha256sum -c -
+          candidate=dist/release/telegram_webproxy.js
+          node benchmarks/bridge-admission.mjs "--against-file=$file" "--candidate=$candidate"
+          node benchmarks/startup.mjs --quick --tcp "--against-file=$file" "--candidate=$candidate"
+          for version in "$file" "$candidate"; do
+            node --expose-gc benchmarks/transport.mjs --rounds=11 --sizes --concurrent --verify --tcp --tcp-baseline \
+              '--only=1 KiB 下载,分片媒体上传,32 Lane 混合传输' "--against-file=$file" "--candidate=$version"
+          done

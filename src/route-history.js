@@ -4,7 +4,7 @@ const MIN_SAMPLES = 4;
 const EWMA_WEIGHT = 0.2;
 
 export class RouteHistory {
-  samples = new Float64Array(SAMPLE_LIMIT);
+  samples = null;
   total = 0;
   updatedAt = -Infinity;
   successEWMA = null;
@@ -17,7 +17,8 @@ export class RouteHistory {
     }
     this.updatedAt = now;
     const success = outcome === 'success';
-    this.samples[this.total++ % SAMPLE_LIMIT] = success ? elapsed : outcome === 'timeout' ? -2 : -1;
+    const samples = this.samples ??= new Float64Array(SAMPLE_LIMIT);
+    samples[this.total++ % SAMPLE_LIMIT] = success ? elapsed : outcome === 'timeout' ? -2 : -1;
     this.successEWMA = this.average(this.successEWMA, Number(success));
     if (success) this.delayEWMA = this.average(this.delayEWMA, elapsed);
   }

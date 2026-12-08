@@ -8,7 +8,7 @@ const MIN_SAMPLES = 4;
 const EWMA_WEIGHT = 0.2;
 
 class RouteHistory {
-  samples = new Float64Array(SAMPLE_LIMIT);
+  samples = null;
   total = 0;
   updatedAt = -Infinity;
   successEWMA = null;
@@ -21,7 +21,8 @@ class RouteHistory {
     }
     this.updatedAt = now;
     const success = outcome === 'success';
-    this.samples[this.total++ % SAMPLE_LIMIT] = success ? elapsed : outcome === 'timeout' ? -2 : -1;
+    const samples = this.samples ??= new Float64Array(SAMPLE_LIMIT);
+    samples[this.total++ % SAMPLE_LIMIT] = success ? elapsed : outcome === 'timeout' ? -2 : -1;
     this.successEWMA = this.average(this.successEWMA, Number(success));
     if (success) this.delayEWMA = this.average(this.delayEWMA, elapsed);
   }
@@ -392,6 +393,7 @@ async function readBoundedBody(request, limit) {
     clearTimeout(timer);
     // Reader cancellation can wait for the sender. It must not delay the response.
     void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -770,20 +772,22 @@ async function obfuscationCipher(head, secret, reverse = false) {
 }
 
 function readHead(head) {
-  const tag = view(head).getUint32(56, true);
+  const header = view(head);
+  const tag = header.getUint32(56, true);
   const mode = tag === 0xefefefef ? 0xef : tag === 0xeeeeeeee ? 0xee : tag === 0xdddddddd ? 0xdd : 0;
-  const dc = view(head).getInt16(60, true);
+  const dc = header.getInt16(60, true);
   if (!mode || Math.abs(dc) < 1 || Math.abs(dc) > 5) throw new LaneFault('obfuscation');
   return { mode, dc: Math.abs(dc), media: dc < 0 };
 }
 
+const forbiddenHeadPrefixes = [0x48454144, 0x504f5354, 0x47455420, 0x4f505449, 0xeeeeeeee, 0xdddddddd, 0x16030102];
+
 function makeHead({ mode, dc, media }) {
   const head = new Uint8Array(64);
   const header = view(head);
-  const forbidden = [0x48454144, 0x504f5354, 0x47455420, 0x4f505449, 0xeeeeeeee, 0xdddddddd, 0x16030102];
   do {
     crypto.getRandomValues(head);
-  } while (head[0] === 0xef || forbidden.includes(header.getUint32(0)) || !header.getUint32(4));
+  } while (head[0] === 0xef || forbiddenHeadPrefixes.includes(header.getUint32(0)) || !header.getUint32(4));
   head.fill(mode, 56, 60);
   header.setInt16(60, media ? -dc : dc, true);
   return head;
@@ -2068,6 +2072,7 @@ function runBridge(origin, fast, bootstrap) {
   const lanes = new Map(), used = new Set();
   const lifetime = new AbortController();
   const rejected = Symbol();
+  const maxQueued = 32 * 1024 * 1024;
   const startMs = 12000, firstUpgradeMs = 5500, firstUploadMs = 5500;
   // Include TCP fallback + KWS dialing + the maximum learned response window.
   // Worker-side failures still close ordinary silent upstreams after 5 seconds.
@@ -2077,7 +2082,7 @@ function runBridge(origin, fast, bootstrap) {
   let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
   let startupDeadline = 0, startupTimer;
   let ticket = '', grant = '', until = 0, renewal;
-  let pendingBytes = 0, pendingItems = 0;
+  let pendingBytes = 0, pendingItems = 0, bufferedUpperBound = 0;
   let trafficTimer = null, sentBytes = 0, receivedBytes = 0;
 
   function report(state) {
@@ -2180,6 +2185,26 @@ function runBridge(origin, fast, bootstrap) {
     fail();
   }
 
+  async function readWelcome(response) {
+    const reader = response.body?.getReader();
+    if (!reader) return null;
+    const welcome = new Uint8Array(8);
+    let offset = 0, done = false;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        done = chunk.done;
+        if (done) return offset === welcome.length ? welcome.buffer : null;
+        if (chunk.value.byteLength > welcome.length - offset) return null;
+        welcome.set(chunk.value, offset);
+        offset += chunk.value.byteLength;
+      }
+    } finally {
+      if (!done) void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
   async function request(path, auth, body, code) {
     const deadline = Math.min(startupDeadline || Infinity, performance.now() + 21500);
     for (let attempt = 0; attempt < 4 && !closed; attempt++) {
@@ -2198,7 +2223,7 @@ function runBridge(origin, fast, bootstrap) {
           signal: control.signal,
         });
         if (response.status === code && !control.signal.aborted) {
-          const welcome = body ? await response.arrayBuffer() : null;
+          const welcome = body ? await readWelcome(response) : null;
           if (!control.signal.aborted && performance.now() <= deadline) return { response, welcome };
         }
         response.body?.cancel().catch(() => {});
@@ -2256,12 +2281,14 @@ function runBridge(origin, fast, bootstrap) {
   }
 
   function socketBuffer(socket) {
+    if (!socket) return 0;
     try {
-      const amount = socket?.bufferedAmount;
-      return Number.isSafeInteger(amount) && amount >= 0 ? amount : 0;
-    } catch {
-      return 0;
-    }
+      const amount = socket.bufferedAmount;
+      if (Number.isSafeInteger(amount) && amount >= 0) return amount;
+    } catch {}
+    // Some WebViews report an invalid value. Keep sampling in those runtimes.
+    bufferedUpperBound = Infinity;
+    return 0;
   }
 
   function setFirstDeadline(lane, delay) {
@@ -2298,6 +2325,7 @@ function runBridge(origin, fast, bootstrap) {
         data = joined.buffer;
       }
       ws.send(data);
+      bufferedUpperBound += length;
       if (lane.firstBusinessEnd && last >= lane.firstBusinessEnd) {
         lane.firstBusinessEnd = 0;
         setFirstDeadline(lane, firstDataMs);
@@ -2407,9 +2435,15 @@ function runBridge(origin, fast, bootstrap) {
   }
 
   function enqueue(buffer) {
-    let buffered = 0;
+    let buffered = bufferedUpperBound;
     const touched = new Set();
-    for (const lane of lanes.values()) buffered += socketBuffer(lane.socket);
+    // Only send() can increase bufferedAmount. Between scans, count every
+    // accepted send and ignore drains, which keeps this an upper bound.
+    if (pendingBytes + buffered + buffer.byteLength > maxQueued) {
+      buffered = 0;
+      for (const lane of lanes.values()) buffered += socketBuffer(lane.socket);
+      if (bufferedUpperBound !== Infinity) bufferedUpperBound = buffered;
+    }
     eachFrame(buffer, (type, id, length, start, end, view) => {
       if (closed) return;
       if (!id) throw Error();
@@ -2426,7 +2460,7 @@ function runBridge(origin, fast, bootstrap) {
                  !(type === 4 && length === 4 && view.getUint32(start + 8))) throw Error();
       if (!lane) return; // Late DATA or WINDOW for a lane that has closed.
       const size = end - start;
-      if (pendingBytes + buffered + size > 33554432 || pendingItems >= 16384 ||
+      if (pendingBytes + buffered + size > maxQueued || pendingItems >= 16384 ||
           lane.bytes + socketBuffer(lane.socket) + size > 8388608 ||
           lane.queue.length - lane.head >= 1024) {
         finish(lane, true);
@@ -2470,9 +2504,9 @@ function runBridge(origin, fast, bootstrap) {
         if (!result || result === rejected || closed) { fail(); return; }
         welcome = result.welcome;
         const { headers } = result.response;
-        if (headers.get('X-Carrier-Mode') !== 'websocket-lanes' ||
-            welcome.byteLength !== 8 || new DataView(welcome).getUint32(0) !== 0x11000000 ||
-            new DataView(welcome).getUint32(4)) throw Error();
+        if (headers.get('X-Carrier-Mode') !== 'websocket-lanes' || !welcome) throw Error();
+        const frame = new DataView(welcome);
+        if (frame.getUint32(0) !== 0x11000000 || frame.getUint32(4)) throw Error();
         grant = headers.get('X-Session-Renewal');
         if (!tokenPattern.test(grant ?? '')) throw Error();
         updateTicket(headers.get('X-Session-Token'), Number(headers.get('X-Session-TTL')));

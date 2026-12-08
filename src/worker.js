@@ -295,6 +295,7 @@ async function readBoundedBody(request, limit) {
     clearTimeout(timer);
     // Reader cancellation can wait for the sender. It must not delay the response.
     void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
