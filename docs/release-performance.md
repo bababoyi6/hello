@@ -17,7 +17,7 @@
 
 ## 实现取舍
 
-Terser 5.46.1 对内嵌的浏览器函数保守压缩一轮并缩短标识符。Worker 最终只做紧凑输出与标识符缩写，保留可读版的传输控制流。Worker 采用 ESM 模式，浏览器函数采用独立的脚本模式。对象属性和公开名称保持可查。Acorn 8.16.0 将模板中实际的行结束字符改为等值的转义写法，HTML 和 CSS 响应仍含原有换行。GPL-3.0 SPDX 声明以字符串指令保留在文件头，源码和许可证保存在仓库。 [Terser 配置](https://terser.org/docs/options/) · [GPL-3.0 许可证](../LICENSE)
+Terser 5.46.1 对内嵌的浏览器函数保守压缩一轮并缩短标识符。Worker 先测试了紧凑输出与标识符缩写，现改用只紧凑输出的默认版本，保留可读版传输控制流和标识符。Worker 采用 ESM 模式，浏览器函数采用独立的脚本模式。Acorn 8.16.0 将模板中实际的行结束字符改为等值的转义写法，HTML 和 CSS 响应仍含原有换行。GPL-3.0 SPDX 声明以字符串指令保留在文件头，源码和许可证保存在仓库。 [Terser 配置](https://terser.org/docs/options/) · [GPL-3.0 许可证](../LICENSE)
 
 发布件的浏览器函数直接作为静态字符串嵌入。字符串解密、运行时 `eval`、`new Function`、控制流平坦化、填充死代码和反调试都会增加成本或改变运行行为，本次构建没有使用这些手法。产物只有一个 JS，不含 source map 或中间编译文件。
 
@@ -28,27 +28,27 @@ Terser 5.46.1 对内嵌的浏览器函数保守压缩一轮并缩短标识符。
 | Cloudflare-vless-trojan | 公开 VLESS Worker 入口显示为 3 行、约 596 KB。行数和字节数可以直接核查，无法单凭成品判断其生成器或运行开销。Hello 直接校验线上要复制的文件字节。 [Worker 入口](https://github.com/yonggekkk/Cloudflare-vless-trojan/blob/main/Vless_workers_pages/_worker.js) |
 | cfnew | 当前精简内核的打包脚本校验部署内容，并生成 SHA-256。Hello 在构建命令中打印单 JS 的 SHA-256，兼顾直接复制和独立验收。 [发布脚本](https://github.com/byJoey/cfnew/blob/core-only/scripts/package-release.py) |
 
-Hello 对两个内嵌浏览器函数单独编译，以实际响应中的脚本通过独立执行为准。当前缩写能降低成品可读性。对于能取得仓库源码的人，压缩版的内容仍然可分析。
+Hello 对两个内嵌浏览器函数单独编译，以实际响应中的脚本通过独立执行为准。浏览器函数的缩写能降低成品可读性。对于能取得仓库源码的人，压缩版的内容仍然可分析。
 
 对照了 `Lane.receive`、`pumpUp`、`pumpDown`、`Bridge.flush`、`PacketAssembly`、CTR、缓冲预算和两条上游路径。TWP 和 ProxyGosha 的密文直通牵涉两端密钥材料，Hello 保留独立计数器及密钥流。cftgwebproxy 可用于核对 KWS 封包边界。旧版报告中的可调整大小 `ArrayBuffer` 试验曾使分片上传从 232.179 降到 217.097 MiB/s，沿用现有的渐进分配与分片处理。 [历史对照审计](./optimization-audit.md) · [分片实验](./performance-follow-up.md) · [Cloudflare Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/)
 
 ## 单文件交付和功能回归
 
-使用 Node 24 执行 `npm run build:release`。部署文件位于本地工作副本的 `dist/release/telegram_webproxy.js`。基线为 111,912 B，可读版为 106,872 B，发布版为 59,240 B。发布版比当前可读版小 44.6%，比基线小 47.1%。
+使用 Node 24 执行 `npm run build:release`。部署文件位于本地工作副本的 `dist/release/telegram_webproxy.js`。基线为 111,912 B，可读版为 106,872 B。默认候选保留 Worker 标识符，压缩后为 76,956 B，比基线小 31.2%。旧候选缩写了 Worker 标识符，压缩后为 59,240 B。
 
-SHA-256 为 `2473109bffd8454664adaf76674e2d55821debb967e856ea9ed969ba8b947138`。两次构建内容一致。已检查文件非空、无 CR/LF/Unicode 行分隔符、无 JavaScript 注释，Node 语法检查通过，原生 `cloudflare:sockets` 导入、所有导出及首页响应已比对。正式发布目录只有这份 JS。
+默认候选 SHA-256 为 `6b7f6a85b900cccc6aaef11e2b00f29113f89c90b7412af5ab8f8de2a250d416`。构建检查文件非空、无 CR/LF/Unicode 行分隔符、无 JavaScript 注释，并比较原生 `cloudflare:sockets` 导入、所有导出及首页响应。正式发布目录只有这份 JS。
 
 | 执行对象 | Node | 本地 workerd |
 | --- | ---: | ---: |
 | 原始基线 | 135 通过 | 11 通过 |
 | 改动后可读版 | 135 通过 | 11 通过 |
-| 单行发布 JS | 135 通过 | 11 通过 |
+| 缩写 Worker 标识符的单行候选 | 135 通过 | 11 通过 |
 
 用例覆盖只配置 `p` 的安装、旧代理链接和密钥向量、登录 Cookie、Origin、CSP、快速和常规票据、续期和撤销、独立 AES-CTR、WebSocket 双向转发、本机 TCP 流、背压、取消和清理。两个浏览器脚本均从实际 HTML 提取，在隔离上下文中执行。
 
-GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 Windows 回归。两台机器各自对可读版和实际单行发布 JS 执行了回归，两套都通过了 135 项 Node 测试和 11 项 workerd 测试。两台机器构建出的发布件 SHA-256 与本机一致。 [GitHub 回归记录](https://github.com/bababoyi6/hello/actions/runs/48009726192)
+GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 Windows 回归。最初测试的单行候选缩写了 Worker 标识符，SHA-256 为 `2473109bffd8454664adaf76674e2d55821debb967e856ea9ed969ba8b947138`。两台机器各自对可读版和这份单行 JS 执行了回归，都通过了 135 项 Node 测试和 11 项 workerd 测试。两台机器构建出的 JS 与本机一致。 [第一组 GitHub 回归](https://github.com/bababoyi6/hello/actions/runs/48009726192)
 
-## 最终发布版性能
+## 缩写 Worker 标识符的候选性能
 
 首次连接每侧 40 轮，所有场景成功。以下为本地 P50 / P95 毫秒，从可读版到发布版。
 
@@ -195,7 +195,7 @@ GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 
 
 原始基线、源码对照、初稿发布对照、加样复测和同文件对照均在 `dist/deep-baseline/`。最终命令的完整输出保存在 `dist/deep-baseline/final-release-build.log`，各工作负载原始结果在 `dist/release-benchmarks/`。
 
-## GitHub Linux 对比当前 main
+## GitHub Linux 对比当前 main（缩写标识符的候选）
 
 基线为 GitHub `main` 的 `a57b3c5`，候选为经过 Windows、Ubuntu 和本机独立构建核对的部署文件。GitHub 使用独立测试分支和合成上游。首连每场景 40 次，吞吐各测 15 轮，1 KiB 和 32 Lane 另跑了同文件对照。 [GitHub 性能记录](https://github.com/bababoyi6/hello/actions/runs/48009736351)
 
@@ -216,3 +216,5 @@ GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 
 修正测试脚本后，同样的等流量对照在两种顺序都复现了 RSS 差异，峰值分别为 147,243,008 → 172,855,296 字节（+17.4%）和 155,324,416 → 171,778,048 字节（+10.6%）。新版两次进程 CPU 分别低 23.4% 和 6.1%。四次均完成相同数据量，应用缓冲峰值约 6.14 MiB，退出后 Lane 和记账缓冲均归零。RSS 是 GitHub Runner 的 Node 进程峰值，含模拟客户端、上游、校验缓冲、运行时及本地内存分配。 [修正压测后的等流量对照](https://github.com/bababoyi6/hello/actions/runs/48012555314)
 
 使用同一份当前源码的可读版和正式单行版作对照，发布版的 RSS 峰值分别高 13.9% 和 2.7%，累计 CPU 低 15.6% 和 9.5%。两版通过了等量传输校验，应用缓冲峰值在同一对样本内完全相同，回收后 Lane 与应用缓冲均归零。这个对照把疑点缩小到发布转换和 Node 运行期分配的组合，随后单独测试保留 Worker 标识符的单行产物。 [同源码可读版与单行版对照](https://github.com/bababoyi6/hello/actions/runs/48013493195)
+
+两份严格单行的候选直接对照时，保留 Worker 标识符的版本两次 `ArrayBuffer` 峰值分别降低 16.0% 和 17.9%，RSS 峰值分别降低 4.6% 和 0.2%，累计 CPU 分别降低 9.9% 和 1.1%。两个方向的数据量和回收结果一致。基于这组数据，默认构建保留 Worker 标识符，继续独立缩写两个内嵌浏览器脚本。 [两种单行产物对照](https://github.com/bababoyi6/hello/actions/runs/48014600470)

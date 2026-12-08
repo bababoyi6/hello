@@ -90,10 +90,10 @@ const declarations = parse(source, syntax).body.filter(node =>
 assert.equal(declarations.length, helpers.size);
 for (const { start, end } of declarations.toReversed()) source = source.slice(0, start) + source.slice(end);
 
-// Keep the Worker control flow as it appears in the readable build.
+// Keep the Worker control flow and identifiers stable in the default release.
 const { code } = await minify(source, {
   module: true, compress: false,
-  mangle: process.argv.includes('--preserve-worker-names') ? false : { reserved: ['dashboardSeed', 'ProxySeedStore'] },
+  mangle: process.argv.includes('--mangle-worker-names') ? { reserved: ['dashboardSeed', 'ProxySeedStore'] } : false,
   format, sourceMap: false,
 });
 const minified = JSON.stringify(license) + ';' + flattenTemplates(code, 'module');
