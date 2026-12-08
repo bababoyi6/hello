@@ -42,7 +42,7 @@ async function open(index) {
   const packetBytes = fragmentedMedia && index < 2 ? 768 * 1024 : 1024;
   const client = new RelaySocket(), peer = new RelaySocket();
   let decipher, reverse, deliver, expected, uploaded = false, readClosed = false, ingress;
-  let downstream = Buffer.alloc(0);
+  let downstream, downstreamBytes = 0;
   const write = wire => {
     if (!decipher) {
       assert.equal(wire.length, 64);
@@ -74,9 +74,12 @@ async function open(index) {
   client.onSend = message => visitFrames(message, (type, sid, bytes, start, end) => {
     assert.equal(sid, id);
     if (type !== 2) return;
-    downstream = Buffer.concat([downstream, fixture.fromWorker.update(bytes.subarray(start, end))]);
+    const clear = fixture.fromWorker.update(bytes.subarray(start, end));
+    assert.ok(downstreamBytes + clear.length <= downstream.length, 'received too many bytes');
+    downstream.set(clear, downstreamBytes);
+    downstreamBytes += clear.length;
     client.receive(encodeFrame(4, id, windowFrame(end - start)));
-    if (downstream.length >= expected.length) deliver();
+    if (downstreamBytes === downstream.length) deliver();
   });
   group.active++;
   const lane = new Lane(client, id, fixture.secret, group, dial);
@@ -87,8 +90,10 @@ async function open(index) {
   return {
     async transfer(iteration) {
       uploaded = false;
-      downstream = Buffer.alloc(0);
       expected = packet(Buffer.alloc(packetBytes - 4, iteration + index));
+      // Retain each received byte once so the test fixture does not repeatedly copy completed fragments.
+      downstream = Buffer.allocUnsafe(expected.length);
+      downstreamBytes = 0;
       let timer;
       try {
         await new Promise((resolve, reject) => {
