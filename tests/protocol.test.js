@@ -23,7 +23,10 @@ it('allows password setup and keeps portal sessions separate from stable proxy c
   expect(welcome).not.toMatch(/tg:\/\/|PROXY_SEED|Telegram|\/admin|<form/);
   const admin = await worker.fetch(new Request(ORIGIN + '/admin'), env);
   expect(admin.headers.get('Referrer-Policy')).toBe('same-origin');
-  expect(await admin.text()).toContain('<form action="/admin" method="post">');
+  const signInPage = await admin.text();
+  expect(signInPage).toContain('<form action="/admin" method="post">');
+  expect(signInPage).toContain('<title>登录</title>');
+  expect(signInPage).toContain('color-scheme: dark;');
   for (const path of ['/login', '/manage']) {
     expect((await worker.fetch(new Request(ORIGIN + path), env)).status).toBe(404);
   }
@@ -48,7 +51,10 @@ it('allows password setup and keeps portal sessions separate from stable proxy c
   expect(page.headers.get('Referrer-Policy')).toBe('same-origin');
   const panel = await page.text();
   expect(panel).toContain(PROXY_SECRET);
-  expect(panel).toContain('href="/admin?diagnostics=1"');
+  expect(panel).toContain('<h1>TG WEB 代理</h1>');
+  expect(panel).toContain('<title>TG WEB 代理</title>');
+  expect(panel).toContain('color-scheme: dark;');
+  expect(panel).not.toContain('prefers-color-scheme');
   const rotated = { ...env, p: 'another memorable password' };
   for (const response of await Promise.all([
     manage(env, 'https://other.example.com'),
@@ -100,11 +106,11 @@ it('rejects an implausibly future-dated portal cookie without deriving credentia
   expect(derive).not.toHaveBeenCalled();
 });
 
-it('keeps per-DC results private and separates failed attempts from successful fallback and cancellation', async () => {
+it('keeps the former diagnostics URL private after a successful fallback or cancellation', async () => {
   const origin = 'https://diagnostics.example.com';
   const path = '/admin?diagnostics=1';
   const unauthenticated = await worker.fetch(new Request(origin + path), ENV);
-  expect(await unauthenticated.text()).not.toContain('Telegram 数据中心');
+  expect(await unauthenticated.text()).not.toContain('tg://webproxy');
   const route = { dc: 5, media: true };
   const peer = new FakeSocket();
   const fetcher = vi.fn(async () => ({
@@ -112,6 +118,7 @@ it('keeps per-DC results private and separates failed attempts from successful f
   }));
   fetcher.mockResolvedValueOnce(new Response(null, { status: 502 }));
   expect(await connectKWS(route, new AbortController().signal, fetcher)).toBe(peer);
+  expect(fetcher).toHaveBeenCalledTimes(2);
   const abort = new AbortController();
   const cancelled = connectKWS(route, abort.signal, () => new Promise(() => {}));
   abort.abort();
@@ -121,10 +128,9 @@ it('keeps per-DC results private and separates failed attempts from successful f
   }), ENV);
   const cookie = login.headers.get('Set-Cookie').split(';', 1)[0];
   const response = await worker.fetch(new Request(origin + path, { headers: { Cookie: cookie } }), ENV);
-  const html = await response.text();
-  expect(html).toMatch(/DC 5 · 媒体<\/dt><dd>成功 1 \/ 1（100%），取消 1，备用尝试 1/);
-  expect(html).toContain('HTTP 1');
-  expect(html).not.toContain('kws5-1.web.telegram.org');
+  expect(response.status).toBe(303);
+  expect(response.headers.get('Location')).toBe('/admin');
+  expect(await response.text()).toBe('');
   expect(response.headers.get('Cache-Control')).toBe('no-store');
 });
 
@@ -428,27 +434,11 @@ describe('carrier authentication', () => {
     expect(html).not.toContain('382abaf798ad5db247fdccdb3fd6521d8c99ced045d85ff689a997a6a4baec88');
     expect(html).not.toContain(ENV.PORTAL_KEY);
     expect(html).not.toContain('当前实例诊断');
+    expect(html).not.toMatch(/累计流量|详细记录|检查站点连接|P95|WebSocket 升级/);
     expect(html.match(/tg:\/\/webproxy\?/g)).toHaveLength(1);
-    expect(html).toContain('<details class="disclosure" id="link-disclosure">');
-    const diagnostic = new Request(ORIGIN + '/admin?diagnostics=1', {
-      headers: { Cookie: cookie, 'cf-placement': 'remote-NRT' },
-    });
-    Object.defineProperty(diagnostic, 'cf', { value: { colo: 'HKG', clientTcpRtt: 42 } });
-    const debug = await worker.fetch(diagnostic, ENV);
-    const details = await debug.text();
-    expect(debug.headers.get('cache-control')).toBe('no-store');
-    expect(debug.headers.get('x-robots-tag')).toBe('noindex, nofollow');
-    expect(debug.headers.get('permissions-policy')).toContain('clipboard-write=()');
-    expect(details.includes(PROXY_SECRET) || details.includes('tg://webproxy?')).toBe(false);
-    expect(details).toContain('<details class="metrics"><summary>详细记录</summary>');
-    expect(details).toContain('检查站点连接');
-    expect(details).toContain('当前实例诊断');
-    expect(details).toContain('接入机房（colo）</dt><dd>HKG');
-    expect(details).not.toContain('remote-NRT');
-    expect(details).toContain('应用缓冲当前 / 峰值');
-    expect(details).toContain('客户端到 Cloudflare RTT</dt><dd>42 ms');
-    expect(details).toContain('代理升级请求的入口 RTT');
-    expect(details).toContain('Telegram KWS 握手成功');
+    expect(html).toContain('id="link" tabindex="0" aria-labelledby="proxy-link"');
+    expect(html).toContain('id="copy">一键复制</button>');
+    expect(html).not.toContain('打开 Telegram');
     const head = await worker.fetch(new Request(ORIGIN + '/admin', { method: 'HEAD', headers: { Cookie: cookie } }), ENV);
     expect(await head.text()).toBe('');
     const bridge = await worker.fetch(new Request(ORIGIN + '/?bridge=' + VECTOR), ENV);

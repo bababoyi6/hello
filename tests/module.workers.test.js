@@ -266,14 +266,6 @@ it.each(['client', 'upstream'])('streams through real workerd sockets when the %
       name: 'AES-CTR', counter: clientMaterial.subarray(32), length: 128,
     }, expectedKey, payload);
     expect(received).toEqual(new Uint8Array(expected));
-    const diagnostics = await worker.fetch(new Request(base + '/admin?diagnostics=1', {
-      headers: { Cookie: await adminCookie() },
-    }), env);
-    const details = await diagnostics.text();
-    for (const label of ['客户端 WebSocket 升级成功', 'Telegram KWS 握手成功', '发送首包至收到业务响应', '升级后首次业务响应转发']) {
-      expect(new RegExp(label + '</dt><dd>\\d+ 次，P50 [^，]+，P95').test(details)).toBe(true);
-    }
-    expect(details).toContain('DC 3 · 媒体');
     if (closer === 'client') {
       client.close(1000);
       expect((await peerClosed).code).toBe(1000);

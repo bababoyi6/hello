@@ -4,7 +4,7 @@ import { RouteHistory, RoutePreference } from './route-history.js';
 import { append, binary, EMPTY, KiB, LaneFault, MAX_PACKET, MiB, subtle, view } from './relay-primitives.js';
 import { advanceCounter, createCTR, makeHead, obfuscationCipher, packetSize, PacketAssembly, readHead } from './transport-crypto.js';
 import { runBridge } from './bridge.js';
-import { portalCheckAccess, portalLinkActions, portalStyles } from './admin-ui.js';
+import { portalLinkActions, portalStyles } from './admin-ui.js';
 // Derived from ToiCF/CF-Workers-TGProxy, e565c57ff58656fd544755f67e1c266148c0b88f, with modifications through 2026-11-20.
 
 /* @inline route-history.js */
@@ -334,8 +334,7 @@ function responseLimit(history, now) {
   const delay = history.confident(now) && history.successEWMA >= 0.75 ? history.delayEWMA : 0;
   return Math.min(FIRST_RESPONSE_MAX_MS, Math.max(FIRST_RESPONSE_MS, Math.ceil(delay * 3 + 750)));
 }
-let uploadedBytes = 0, releasedLanes = 0;
-let upstreamBytes = 0, forwardedBytes = 0;
+let releasedLanes = 0;
 let activeLanes = 0, queuedBytes = 0, peakQueuedBytes = 0, recordedIds = 0, nextSweep = 0;
 
 function getGroup(key, expires) {
@@ -396,18 +395,6 @@ function observeTiming(histogram, milliseconds) {
   let bucket = 0;
   while (bucket < timingBounds.length && milliseconds > timingBounds[bucket]) bucket++;
   if (histogram[bucket] < 0x7fffffff) histogram[bucket]++;
-}
-
-function timingSummary(histogram) {
-  const samples = histogram.reduce((sum, count) => sum + count, 0);
-  if (!samples) return '暂无样本';
-  const bound = quantile => {
-    const target = Math.ceil(samples * quantile);
-    let seen = 0, bucket = 0;
-    while ((seen += histogram[bucket]) < target) bucket++;
-    return bucket < timingBounds.length ? '≤ ' + timingBounds[bucket] : '> ' + timingBounds.at(-1);
-  };
-  return samples + ' 次，P50 ' + bound(0.5) + ' ms，P95 ' + bound(0.95) + ' ms';
 }
 
 function createWorker(dial = dialUpstream, directTCP = false) {
@@ -516,7 +503,12 @@ async function routePortal(request, env, url, host, password) {
     return probe ? unavailable() : loginResponse(method);
   }
   if (probe) return new Response(null, { status: 204, headers: noStore });
-  return portalResponse(host, cfg.secret, request, Boolean(search));
+  if (search) {
+    return new Response(null, {
+      status: 303, headers: { ...noStore, Location: adminPath, 'X-Robots-Tag': 'noindex, nofollow' },
+    });
+  }
+  return portalResponse(method, host, cfg.secret);
 }
 
 async function route(request, env, dial, directTCP) {
@@ -1548,7 +1540,7 @@ class Lane {
       if (this.directTCP) {
         this.firstDispatch = true;
         await this.writeTCP(peer, wire);
-        this.businessSent(wire.length);
+        this.businessSent();
         return;
       }
       let start = 0;
@@ -1558,7 +1550,7 @@ class Lane {
         // Each KWS message is a complete MTProto transport packet.
         this.firstDispatch = true;
         this.writeNative(peer, start === 0 && end === wire.length ? wire : wire.subarray(start, end));
-        this.businessSent(end - start);
+        this.businessSent();
         start = end;
       }
     } finally {
@@ -1566,8 +1558,7 @@ class Lane {
     }
   }
 
-  businessSent(size) {
-    uploadedBytes += size;
+  businessSent() {
     if (this.firstSentAt !== null || this.ended) return;
     this.firstSentAt = Date.now();
     this.responseMs ??= peerFeedback.get(this.peer)?.limit() ?? FIRST_RESPONSE_MS;
@@ -1666,7 +1657,6 @@ class Lane {
         if (this.firstSentAt !== null) this.finishResponse('success');
       }
       this.receivedUpstream += data.length;
-      upstreamBytes += data.length;
       if (!this.firstUpstream) {
         observeTiming(timings.firstUpstream, Date.now() - this.openedAt);
         this.firstUpstream = true;
@@ -1695,7 +1685,6 @@ class Lane {
   }
 
   recordForwarded(size) {
-    forwardedBytes += size;
     this.forwardedUpstream += size;
     if (this.responseAt !== null && this.forwardedUpstream > this.responseOffset && !this.businessForwarded) {
       this.businessForwarded = true;
@@ -1947,17 +1936,16 @@ function bridgeResponse(host, boot, fast) {
   ].join('; '), permissions + ', clipboard-read=(), clipboard-write=()', { noIndex: true });
 }
 
-function portalDocument(method, title, content, { layout = '', script, connect = false, clipboard = false, status = 200 } = {}) {
+function portalDocument(method, title, content, { layout = '', script, clipboard = false, status = 200 } = {}) {
   const nonce = b64(random(18));
   const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " +
-    (connect ? "connect-src 'self'; " : '') +
     (script ? "script-src 'nonce-" + nonce + "'; " : '') + "style-src 'nonce-" + nonce + "'";
   const body = method === 'HEAD' ? null : `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} · 站点管理</title>
+<title>${title}</title>
 <style nonce="${nonce}">${portalStyles}</style>
 </head>
 <body>
@@ -1970,157 +1958,27 @@ ${script ? '<script nonce="' + nonce + '">(' + script.toString() + ')();</script
     { status, form: true });
 }
 
-function portalResponse(host, secret, request, diagnostics) {
-  const toolbar = `<header class="toolbar">
-  <nav aria-label="管理导航">
-    <a href="${adminPath}"${diagnostics ? '' : ' aria-current="page"'}>代理设置</a>
-    <a href="${adminPath}?diagnostics=1"${diagnostics ? ' aria-current="page"' : ''}>连接检查</a>
-  </nav>
-  <form action="${logoutPath}" method="post"><button type="submit">退出登录</button></form>
-</header>`;
-  if (diagnostics) {
-    const panel = `${toolbar}
-<h1>连接检查</h1>
-<p class="muted">如果 Telegram 一直显示「连接中」，先检查这台设备能否访问代理站点。</p>
-<section class="panel" aria-labelledby="device-check">
-  <h2 id="device-check">这台设备</h2>
-  <button type="button" id="probe">检查站点连接</button>
-  <p class="feedback" id="probe-result" role="status"></p>
-  <p class="connection-note">${portalConnectionNote()}</p>
-</section>
-${request.method === 'HEAD' ? '' : portalDiagnostics(request)}`;
-    return portalDocument(request.method, '连接检查', panel, { script: portalCheckAccess, connect: true });
-  }
-
+function portalResponse(method, host, secret) {
+  const title = 'TG WEB 代理';
   const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
-  const panel = `${toolbar}
-<h1>代理设置</h1>
-<p class="host">${host}</p>
-<section class="panel" aria-labelledby="proxy-link">
-  <h2 id="proxy-link">代理链接</h2>
-  <p class="muted">打开 Telegram，按提示添加并启用代理。请妥善保管此链接。</p>
-  <div class="actions">
-    <button class="primary" type="button" id="launch">打开 Telegram</button>
-    <button type="button" id="copy">复制链接</button>
+  const content = `<header class="toolbar">
+  <div class="identity">
+    <h1>${title}</h1>
+    <p class="host">${host}</p>
   </div>
-  <p class="feedback" id="feedback" role="status"></p>
-  <details class="disclosure" id="link-disclosure">
-    <summary>查看代理链接</summary>
-    <textarea id="link" aria-label="代理链接" readonly spellcheck="false" autocomplete="off">${link}</textarea>
-  </details>
+  <form action="${logoutPath}" method="post"><button class="logout" type="submit">退出登录</button></form>
+</header>
+<section class="settings" aria-labelledby="proxy-link">
+  <h2 class="proxy-heading" id="proxy-link">代理链接</h2>
+  <div>
+    <code class="link-field" id="link" tabindex="0" aria-labelledby="proxy-link">${link}</code>
+    <div class="link-actions">
+      <button class="primary" type="button" id="copy">一键复制</button>
+      <p class="link-note" id="feedback" role="status">请妥善保管此链接。</p>
+    </div>
+  </div>
 </section>`;
-  return portalDocument(request.method, '代理设置', panel, { script: portalLinkActions, clipboard: true });
-}
-
-function upstreamSummary() {
-  let rows = '';
-  for (const [index, stats] of upstreamStats.entries()) {
-    const finished = stats.connected + stats.failed;
-    if (!finished && !stats.cancelled && !stats.retries) continue;
-    const rate = finished ? Math.round(stats.connected * 100 / finished) + '%' : '暂无';
-    rows += '<dt>DC ' + (Math.floor(index / 2) + 1) + (index % 2 ? ' · 媒体' : ' · 通用') + '</dt><dd>' +
-      '成功 ' + stats.connected + ' / ' + finished + '（' + rate + '），取消 ' + stats.cancelled +
-      '，备用尝试 ' + stats.retries + '<br>' + timingSummary(stats.timing) +
-      '<br>拨号错误：超时 ' + stats.timeout + '，网络 ' + stats.network +
-      '，HTTP ' + stats.http + '，协议 ' + stats.protocol +
-      routeHistorySummary('官方主端点', kwsRouter.paths[index][0]) +
-      routeHistorySummary('官方备用端点', kwsRouter.paths[index][1]) + '</dd>';
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无 KWS 拨号样本。</p>';
-}
-
-function tcpSummary() {
-  let rows = '';
-  for (const [index, stats] of tcpStats.entries()) {
-    const finished = stats.connected + stats.failed;
-    if (!finished && !stats.cooldown) continue;
-    rows += '<dt>DC ' + (index + 1) + '</dt><dd>建连 ' + stats.connected + ' / ' + finished +
-      '，超时 ' + stats.timeout + '，冷却回退 ' + stats.cooldown +
-      '<br>' + timingSummary(stats.timing) + routeHistorySummary('TCP', tcpRoutes[index]) + '</dd>';
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无 TCP 拨号样本。</p>';
-}
-
-function routeHistorySummary(label, route) {
-  const time = Date.now();
-  const line = (phase, history) => {
-    const stats = history.summary(time);
-    if (!stats) return '<br>' + label + ' ' + phase + ' · 暂无近期样本';
-    const delay = stats.delay === null ? '暂无' : Math.round(stats.delay) + ' ms';
-    const percentiles = stats.p50 === null ? '暂无' : stats.p50 + ' / ' + stats.p95 + ' ms';
-    return '<br>' + label + ' ' + phase + ' · 成功 ' + stats.successful + ' / ' + stats.count +
-      '，超时 ' + stats.timeouts + '，成功率 EWMA ' + Math.round(stats.success * 100) + '%' +
-      '，耗时 EWMA ' + delay + '，P50 / P95 ' + percentiles;
-  };
-  return line('拨号', route.dial) + line('首响应', route.response);
-}
-
-function businessResponseSummary() {
-  let rows = '';
-  for (const [index, routes] of responseStats.entries()) {
-    for (const [type, stats] of routes.entries()) {
-      const total = stats.success + stats.failed + stats.timeout;
-      if (!total) continue;
-      rows += '<dt>DC ' + (Math.floor(index / 2) + 1) + (index % 2 ? ' · 媒体' : ' · 普通') +
-        (type ? ' · KWS' : ' · TCP') + '</dt><dd>收到响应 ' + stats.success + ' / ' + total +
-        '，超时 ' + stats.timeout + '，提前断开 ' + stats.failed +
-        '<br>' + timingSummary(stats.timing) + '</dd>';
-    }
-  }
-  return rows ? '<dl>' + rows + '</dl>' : '<p>暂无首响应样本。</p>';
-}
-
-function portalConnectionNote() {
-  let attempted = false;
-  for (const group of responseStats) {
-    for (const route of group) {
-      if (route.success) return '本站已有连接收到过 Telegram 的回应。';
-      attempted ||= Boolean(route.failed || route.timeout);
-    }
-  }
-  return attempted ? '本站有连接请求，暂未收到 Telegram 的回应。' : '本站暂未记录到 Telegram 回应。';
-}
-
-function portalDiagnostics(request) {
-  const colo = request.cf?.colo ?? '';
-  const incoming = /^[A-Z]{3}$/.test(colo) ? colo : '未提供';
-  const rtt = clientRtt(request);
-  const pageRtt = Number.isFinite(rtt) && rtt >= 0 ? rtt + ' ms' : '未提供';
-
-  return '<details class="metrics"><summary>详细记录</summary><h2>当前实例诊断</h2>' +
-    '<p>机房和 RTT 来自本次管理页请求的 Cloudflare 元数据，反映该请求的接入位置与往返耗时。</p><dl>' +
-    '<dt>接入机房（colo）</dt><dd>' + incoming + '</dd>' +
-    '<dt>客户端到 Cloudflare RTT</dt><dd>' + pageRtt + '</dd></dl>' +
-    '<details class="timings"><summary>连接时序与流控</summary>' +
-    '<p>百分位数按时间区间统计。业务响应从首包交给上游传输后计时。</p><dl>' +
-    '<dt>Bridge 配置与密钥准备</dt><dd>' + timingSummary(timings.bridgeConfig) + '</dd>' +
-    '<dt>成功签发 Bridge 页面</dt><dd>' + timingSummary(timings.bridgePage) + '</dd>' +
-    '<dt>代理升级请求的入口 RTT</dt><dd>' + timingSummary(timings.client) + '</dd>' +
-    '<dt>客户端 WebSocket 升级成功</dt><dd>' + timingSummary(timings.upgrade) + '</dd>' +
-    '<dt>升级后收齐 64 字节头部</dt><dd>' + timingSummary(timings.clientHead) + '</dd>' +
-    '<dt>升级后开始上游拨号</dt><dd>' + timingSummary(timings.dialStart) + '</dd>' +
-    '<dt>Telegram TCP 建连成功</dt><dd>' + timingSummary(timings.tcp) + '</dd>' +
-    '<dt>Telegram KWS 握手成功</dt><dd>' + timingSummary(timings.kws) + '</dd>' +
-    '<dt>升级后送出上游初始化头部</dt><dd>' + timingSummary(timings.upstreamHeader) + '</dd>' +
-    '<dt>升级后送出首份业务数据</dt><dd>' + timingSummary(timings.firstBusiness) + '</dd>' +
-    '<dt>发送首包至收到业务响应</dt><dd>' + timingSummary(timings.businessResponse) + '</dd>' +
-    '<dt>升级后首次业务响应转发</dt><dd>' + timingSummary(timings.businessForwarded) + '</dd>' +
-    '<dt>升级后收到首批上游数据</dt><dd>' + timingSummary(timings.firstUpstream) + '</dd>' +
-    '<dt>升级后转发首批数据</dt><dd>' + timingSummary(timings.firstForwarded) + '</dd>' +
-    '<dt>等待客户端接收额度</dt><dd>' + timingSummary(timings.downCredit) + '</dd>' +
-    '<dt>等待 WebSocket 发送缓冲</dt><dd>' + timingSummary(timings.downSocket) + '</dd>' +
-    '<dt>上游接收 / 已转发</dt><dd>' + upstreamBytes + ' / ' + forwardedBytes + ' 字节</dd></dl></details>' +
-    '<h2>业务首响应</h2>' + businessResponseSummary() +
-    '<h2>普通 DC · TCP</h2>' + tcpSummary() +
-    '<h2>Telegram KWS</h2><p>成功率按已完成的 KWS 拨号计算。取消单列，失败原因按实际尝试计数。</p>' + upstreamSummary() +
-    '<h2>资源与故障</h2><dl>' +
-    Object.entries(counters).sort(([a], [b]) => a.localeCompare(b))
-      .map(([kind, value]) => '<dt>' + kind + '</dt><dd>' + value + '</dd>').join('') +
-    '<dt>活动 / 已释放连接</dt><dd>' + activeLanes + ' / ' + releasedLanes + '</dd>' +
-    '<dt>已发送上行字节</dt><dd>' + uploadedBytes + '</dd>' +
-    '<dt>进行中的拨号</dt><dd>' + pendingDials + ' / ' + MAX_PENDING_DIALS + '</dd>' +
-    '<dt>应用缓冲当前 / 峰值</dt><dd>' + queuedBytes + ' / ' + peakQueuedBytes + ' 字节</dd></dl>' +
-    '<p>应用缓冲基于代码记账，运行时原生缓冲仅在接口提供读数时可见。</p></details>';
+  return portalDocument(method, title, content, { script: portalLinkActions, clipboard: true });
 }
 
 function publicHomeResponse(method) {
@@ -2132,14 +1990,16 @@ Commercial support is available at <a href="https://nginx.com/">nginx.com</a>.</
 }
 
 function loginResponse(method, error = '', status = 200) {
-  return portalDocument(method, '登录', `<section class="panel"><h1>站点管理</h1>
-<form action="${adminPath}" method="post">
-  <label for="password">访问密码</label>
-  <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password">
-  <button class="primary" type="submit">登录</button>
-</form>
-${error ? '<p role="alert">' + error + '</p>' : ''}
-<p><a href="/">返回首页</a></p></section>`, { status, layout: 'sign-in' });
+  return portalDocument(method, '登录', `<section class="sign-in-card" aria-labelledby="sign-in-title">
+  <h1 id="sign-in-title">登录</h1>
+  <form action="${adminPath}" method="post">
+    <label for="password">访问密码</label>
+    <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password"${error ? ' aria-describedby="login-error"' : ''}${status === 401 ? ' aria-invalid="true"' : ''}>
+    ${error ? '<p id="login-error" role="alert">' + error + '</p>' : ''}
+    <button class="primary" type="submit">登录</button>
+  </form>
+  <a class="home-link" href="/">返回首页</a>
+</section>`, { status, layout: 'sign-in' });
 }
 
 function publicPage(method, title, content, form = false, status = 200) {

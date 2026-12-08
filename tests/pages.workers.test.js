@@ -17,12 +17,14 @@ it.each([['Pages', pages], ['Workers', workers]])('runs packaged %s with only p 
   expect(login.status).toBe(303);
   const Cookie = login.headers.get('Set-Cookie').split(';')[0];
   const portal = await worker.fetch(new Request(endpoint, { headers: { Cookie } }), env);
-  expect(await portal.text()).toContain('tg://webproxy?server=dashboard.example.com&amp;secret=cff9db686d249771b43ec0b598ce8982');
+  const dashboard = await portal.text();
+  expect(dashboard).toContain('tg://webproxy?server=dashboard.example.com&amp;secret=cff9db686d249771b43ec0b598ce8982');
+  expect(dashboard).not.toContain('累计流量');
   expect((await worker.fetch(new Request(endpoint + '?probe=1', { method: 'HEAD' }), env)).status).toBe(404);
   expect((await worker.fetch(new Request(endpoint + '?probe=1', { method: 'HEAD', headers: { Cookie } }), env)).status).toBe(204);
   const diagnostics = await worker.fetch(new Request(endpoint + '?diagnostics=1', { headers: { Cookie } }), env);
-  expect(diagnostics.headers.get('Content-Security-Policy')).toContain("connect-src 'self'");
-  expect(await diagnostics.text()).toContain('id="probe"');
+  expect(diagnostics.status).toBe(303);
+  expect(diagnostics.headers.get('Location')).toBe('/admin');
 
   const bridge = await worker.fetch(new Request(origin + '/?bridge=2w8TO5ICl4qQE8JmSUukADb63tfkZGdvlFne8wHXdbk'), env);
   const ticket = /"ticket":"([A-Za-z0-9_-]{43})"/.exec(await bridge.text())?.[1];

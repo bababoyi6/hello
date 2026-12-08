@@ -8,11 +8,9 @@
 2. 在 **设置 → 变量和密钥** 添加名为 `p` 的 **Secret**。用密码管理器生成一条独立的随机密码，长度至少 16 字符，保存后部署。
 3. 在 **设置 → 域和路由** 添加 **自定义域**。证书生效后，打开 `https://你的域名/admin`，用 `p` 登录。复制生成的 `tg://webproxy` 链接，在 Telegram 中打开并启用。
 
-## 更新与诊断
+## 更新与回滚
 
 升级前保存当前部署版本，然后替换 Worker 中的完整 JS。同域名、同 `p` 的部署可继续使用原代理链接。请把密码和代理链接都当作私密凭据保存。需要回滚时，在 Dashboard 的 **Deployments** 选择前一部署，或重新上传此前保存的完整 JS。 [Cloudflare 回滚文档](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
-
-如果 Telegram 长时间显示「连接中」，在 `/admin` 打开 **连接检查**，确认这台设备能否访问代理站点。需要排查时可展开 **详细记录**，查看当前 Worker 实例的连接情况。
 
 ## 开发
 
