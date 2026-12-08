@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import assert from 'node:assert/strict';
 import { createCipheriv } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -373,8 +374,10 @@ describe('MTProto and WEB Proxy wire formats', () => {
         expect(encrypt.mock.lastCall[2].buffer).toBe(plain.buffer);
         reused++;
       }
-      expect(Buffer.from(plain)).toEqual(original);
-      expect(Buffer.from(output)).toEqual(expectedClient.update(original));
+      // The strict Node assertion compares Buffer contents without walking
+      // every numeric index through Vitest's generic object comparator.
+      assert.deepEqual(Buffer.from(plain), original, `decoded ${size}-byte fragment`);
+      assert.deepEqual(Buffer.from(output), expectedClient.update(original), `encoded ${size}-byte fragment`);
     }
     expect(reused).toBeGreaterThan(3);
   });
