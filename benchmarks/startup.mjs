@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createHmac, hkdfSync, pbkdf2Sync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -6,7 +7,7 @@ import { useSocketFixture } from '../scripts/node-sockets.mjs';
 import { FakeSocket, HELLO, independentCTR, packet, transportFixture } from '../tests/fixtures.js';
 import { flag, reference } from './reference.mjs';
 
-const { id: baseline, source: baselineSource } = reference('cc6854dac1e368c9ad1b3467bcc7cee276c893c7');
+const { id: baseline, source: baselineSource } = reference(undefined, new URL('../release/telegram_webproxy.js', import.meta.url));
 const moduleUrl = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 const sources = {
   baseline: moduleUrl(baselineSource),
@@ -20,7 +21,9 @@ const proxyKey = Buffer.from(hkdfSync('sha256', seed, 'cf-tgproxy-portal-v1', 't
 const capability = createHmac('sha256', proxyKey).update('tdesktop-web-proxy-bridge-v1\n' + host).digest('base64url');
 const bridgeRequest = () => new Request(origin + '/?bridge=' + capability);
 const recovery = process.argv.includes('--recovery');
-const rounds = recovery ? 3 : process.argv.includes('--quick') ? 12 : 40;
+const rounds = Number(flag('rounds') ?? (recovery ? 3 : process.argv.includes('--quick') ? 12 : 40));
+assert.ok(Number.isSafeInteger(rounds) && rounds >= 3, '--rounds must be an integer of at least 3');
+const includeSamples = process.argv.includes('--samples');
 const warmRuns = recovery ? 0 : 5;
 let run = 0;
 const freshModule = variant => import(sources[variant] + '#run' + ++run);
@@ -270,11 +273,14 @@ for (const mode of modes) {
   }
   for (const [variant, rows] of Object.entries(results)) {
     const metrics = Object.keys(rows[0]).filter(name => rows.every(row => Number.isFinite(row[name])));
+    const p99 = {};
     const summaries = Object.fromEntries(metrics.map(name => {
       const sorted = rows.map(row => row[name]).sort((a, b) => a - b);
       const p = percentile => sorted[Math.ceil(percentile * sorted.length) - 1];
+      p99[name] = Number(p(.99).toFixed(3));
       return [name, [p(.5), p(.95), sorted[0], sorted.at(-1)].map(value => Number(value.toFixed(3)))];
     }));
-    console.log(JSON.stringify({ mode, variant, [recovery ? 'samples' : 'successes']: rows.length, p50P95MinMax: summaries }));
+    console.log(JSON.stringify({ mode, variant, [recovery ? 'samples' : 'successes']: rows.length, p50P95MinMax: summaries, p99 }));
+    if (includeSamples) console.log(JSON.stringify({ mode, variant, rows }));
   }
 }

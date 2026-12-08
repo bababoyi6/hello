@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 
 export const flag = name => process.argv.find(arg => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 
-export function reference(defaultRef) {
-  const file = flag('against-file');
-  const ref = flag('against') ?? (file === undefined ? defaultRef : undefined);
+export function reference(defaultRef, defaultFile) {
+  const requestedRef = flag('against');
+  const file = flag('against-file') ?? (requestedRef === undefined ? defaultFile : undefined);
+  const ref = requestedRef ?? (file === undefined ? defaultRef : undefined);
   if (file !== undefined) {
     if (!file || ref !== undefined) throw new Error('Use one of --against or --against-file');
     const source = readFileSync(file, 'utf8');

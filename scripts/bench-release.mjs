@@ -9,15 +9,16 @@ const cwd = fileURLToPath(root);
 const output = new URL('dist/release-benchmarks/', root);
 mkdirSync(output, { recursive: true });
 
-const readable = 'telegram_webproxy.js';
+const baseline = process.argv.find(arg => arg.startsWith('--against-file='))?.slice(15) ??
+  'release/telegram_webproxy.js';
 const release = 'dist/release/telegram_webproxy.js';
-const comparison = ['--against-file=' + readable, '--candidate=' + release];
+const comparison = ['--against-file=' + baseline, '--candidate=' + release];
 const stability = ['benchmarks/stability.mjs', '--seconds=120', '--lanes=32', '--fragmented-media'];
 const jobs = [
   ['startup', ['benchmarks/startup.mjs', '--tcp', ...comparison]],
   ['transport', ['--expose-gc', 'benchmarks/transport.mjs', '--sizes', '--concurrent', '--verify', '--tcp',
     '--tcp-baseline', ...comparison]],
-  ['stability-readable', [...stability, '--against-file=' + readable]],
+  ['stability-baseline', [...stability, '--against-file=' + baseline]],
   ['stability-release', [...stability, '--against-file=' + release]],
 ];
 for (const [name, args] of jobs) {

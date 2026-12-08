@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'acorn';
 import { minify } from 'terser';
@@ -11,12 +12,17 @@ import './node-sockets.mjs';
 
 const root = new URL('../', import.meta.url);
 const generated = new URL('telegram_webproxy.js', root);
-const output = new URL('dist/release/', root);
+const profile = process.argv.find(arg => arg.startsWith('--profile='))?.slice(10) ??
+  (process.argv.includes('--mangle-worker-names') ? 'full' : 'v0');
+assert.ok(['v0', 'v1', 'v2', 'v3', 'v4', 'v5', 'full'].includes(profile), 'Unknown release profile');
+const output = profile === 'v0' || process.argv.includes('--mangle-worker-names') ?
+  'dist/release/telegram_webproxy.js' : `dist/release-candidates/${profile}.js`;
 const oneLine = /[\r\n\u2028\u2029]/;
 const license = 'SPDX-License-Identifier: GPL-3.0-only';
 const syntax = { ecmaVersion: 'latest', sourceType: 'module' };
 const format = { comments: false, beautify: false, inline_script: true, quote_style: 1 };
 const browserCompress = { defaults: false, dead_code: true, unused: true, passes: 1 };
+const experimentalTools = createRequire(new URL('experiments/minifiers/package.json', root));
 
 // Escape line terminators in untagged templates using their cooked value. This
 // preserves the resulting HTML and CSS, including the newlines in the response.
@@ -68,7 +74,9 @@ function verifyModule(source) {
   assert.deepEqual(imports.map(node => [node.source.value, node.specifiers.map(spec => spec.imported?.name)]),
     [['cloudflare:sockets', ['connect']]]);
   const bindings = module.body.flatMap(node => node.type === 'VariableDeclaration' ? node.declarations : []);
-  assert.equal(bindings.find(node => node.id.name === 'dashboardSeed')?.init.value, '');
+  // esbuild can rename the empty legacy binding. The exact source invariant
+  // is still checked before every compiler sees it.
+  if (profile !== 'v3') assert.equal(bindings.find(node => node.id.name === 'dashboardSeed')?.init.value, '');
   assert.doesNotMatch(source, /\b(?:eval|Function)\s*\(|\bimport\s*\(/);
   execFileSync(process.execPath, ['--check', '--input-type=module'], { input: source });
 }
@@ -90,13 +98,52 @@ const declarations = parse(source, syntax).body.filter(node =>
 assert.equal(declarations.length, helpers.size);
 for (const { start, end } of declarations.toReversed()) source = source.slice(0, start) + source.slice(end);
 
-// Keep the Worker control flow and identifiers stable in the default release.
-const { code } = await minify(source, {
-  module: true, compress: false,
-  mangle: process.argv.includes('--mangle-worker-names') ? { reserved: ['dashboardSeed', 'ProxySeedStore'] } : false,
-  format, sourceMap: false,
-});
-const minified = JSON.stringify(license) + ';' + flattenTemplates(code, 'module');
+const reserved = ['dashboardSeed', 'ProxySeedStore'];
+const hot = new Set(['Lane', 'Queue', 'TCPPeer', 'PacketAssembly', 'createCTR', 'advanceCounter',
+  'encodeFrame', 'encodeDataBatch', 'writeFrame', 'visitFrames', 'packetSize', 'binary', 'view']);
+if (profile === 'v2' || profile === 'v5') {
+  // Reserving an identifier also preserves uses of the same spelling in
+  // unrelated scopes. This errs on the side of limiting the transformation.
+  const collect = node => {
+    if (node.type === 'Identifier') reserved.push(node.name);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) if (item?.type) collect(item);
+      } else if (value?.type) collect(value);
+    }
+  };
+  for (const node of parse(source, syntax).body) {
+    if (hot.has(node.id?.name)) collect(node);
+    for (const declaration of node.declarations ?? []) {
+      if (hot.has(declaration.id?.name)) collect(declaration);
+    }
+  }
+}
+
+async function compileWorker() {
+  if (profile === 'v3') {
+    return experimentalTools('esbuild').transform(source, {
+      format: 'esm', target: 'esnext', legalComments: 'none', charset: 'utf8',
+      minifyWhitespace: true, minifyIdentifiers: true, keepNames: true,
+    });
+  }
+  if (profile === 'v4') {
+    return experimentalTools('@swc/core').minify(source, {
+      module: true, compress: false, mangle: { reserved, keepClassNames: true, keepFnNames: true },
+      format: { comments: false },
+    });
+  }
+  const keepNames = profile !== 'full';
+  return minify(source, {
+    module: true, compress: profile === 'v5' ? { defaults: false, dead_code: true } : false,
+    keep_fnames: keepNames, keep_classnames: keepNames,
+    mangle: profile === 'v0' ? false : { reserved, ...(profile === 'v1' && { module: false, toplevel: false }) },
+    format, sourceMap: false,
+  });
+}
+
+const { code } = await compileWorker();
+const minified = JSON.stringify(license) + ';' + flattenTemplates(code.trim(), 'module');
 verifyModule(minified);
 const original = await import(generated);
 const release = await import('data:text/javascript;base64,' + Buffer.from(minified).toString('base64'));
@@ -116,8 +163,12 @@ const welcomePage = async worker => {
 assert.deepEqual(await welcomePage(release.default), await welcomePage(original.default));
 
 const file = Buffer.from(minified);
-mkdirSync(output, { recursive: true });
-const artifact = new URL('telegram_webproxy.js', output);
+const artifact = new URL(output, root);
+mkdirSync(new URL('.', artifact), { recursive: true });
 writeFileSync(artifact, file);
 assert.deepEqual(readFileSync(artifact), file);
-console.log(`${createHash('sha256').update(file).digest('hex')}  dist/release/telegram_webproxy.js`);
+if (process.argv.includes('--check')) {
+  assert.equal(profile, 'v0', '--check is only available for the default profile');
+  assert.deepEqual(file, readFileSync(new URL('release/telegram_webproxy.js', root)), 'Published Worker differs from the default build');
+}
+console.log(`${createHash('sha256').update(file).digest('hex')}  ${output} (${file.length} bytes)`);

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Commit SHA or ref such as origin/main
+        description: Commit SHA or ref containing the baseline (release mode uses release/telegram_webproxy.js)
         required: true
         type: string
       release:
@@ -19,6 +19,10 @@ on:
         description: Compare compact builds with and without Worker identifier shortening in the memory check
         type: boolean
         default: false
+      deep_validation:
+        description: Run published-baseline controls and the shortlisted candidate matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ concurrency:
 
 jobs:
   compare:
+    if: ${{ !inputs.deep_validation }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -72,7 +77,7 @@ jobs:
         run: |
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
           file="$RUNNER_TEMP/hello-benchmark-baseline.js"
-          git show "$baseline:telegram_webproxy.js" > "$file"
+          git show "$baseline:release/telegram_webproxy.js" > "$file"
           release=dist/release/telegram_webproxy.js
           node benchmarks/startup.mjs --tcp "--against-file=$file" "--candidate=$release"
           node --expose-gc benchmarks/transport.mjs --sizes --concurrent --verify --tcp --tcp-baseline --rounds=15 \
@@ -97,14 +102,59 @@ jobs:
           release=dist/release/telegram_webproxy.js
           file="$RUNNER_TEMP/hello-benchmark-baseline.js"
           if [[ "$COMPARE_WORKER_NAMES" == true ]]; then
-            cp "$release" "$RUNNER_TEMP/hello-preserved.js"
-            node scripts/build-release.mjs --mangle-worker-names
-            cp "$release" "$file"
-            cp "$RUNNER_TEMP/hello-preserved.js" "$release"
+            node scripts/build-release.mjs --profile=full
+            file=dist/release-candidates/full.js
           else
             baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
-            git show "$baseline:telegram_webproxy.js" > "$file"
+            git show "$baseline:release/telegram_webproxy.js" > "$file"
           fi
           for candidate in "$file" "$release" "$release" "$file"; do
             node --expose-gc benchmarks/stability.mjs --passes=1280 --lanes=32 --fragmented-media "--against-file=$candidate"
           done
+  deep:
+    if: inputs.deep_validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BASELINE_REF: ${{ inputs.baseline }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.16.0'
+          cache: npm
+      - name: Prepare the official baseline and the shortlisted single-file candidates
+        shell: bash
+        run: |
+          npm ci
+          node scripts/build-release.mjs --check
+          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          mkdir -p dist/deep-audit
+          git show "$baseline:release/telegram_webproxy.js" > dist/deep-audit/V0.js
+          node scripts/build-release.mjs --profile=full
+          node scripts/build-release.mjs --profile=v1
+          git apply experiments/source-performance.patch experiments/source-cleanup.patch
+          node scripts/build-source.mjs
+          node scripts/build-release.mjs
+          mv dist/release/telegram_webproxy.js dist/release-candidates/source.js
+      - name: Paired cold starts and verified KWS/TCP transfers
+        shell: bash
+        run: |
+          node benchmarks/release-matrix.mjs --phase=startup --rounds=100 --profiles=v1,source
+          node benchmarks/release-matrix.mjs --phase=transport --rounds=15 --profiles=v1,source \
+            '--only=交互小包,1 KiB 下载,持续下载,持续上传,分片媒体上传,32 Lane 混合传输,慢客户端持续下载'
+      - name: Equal-work memory and CPU with a same-file control
+        run: node benchmarks/release-matrix.mjs --phase=memory --passes=1280 --profiles=full,v1,source
+      - name: Save raw JSONL and input hashes
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deep-validation-data
+          path: |
+            dist/deep-audit/**/manifest.json
+            dist/deep-audit/**/*.jsonl
+          retention-days: 14
+          if-no-files-found: warn

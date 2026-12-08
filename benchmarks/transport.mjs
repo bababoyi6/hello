@@ -274,6 +274,7 @@ async function measure(version, spec) {
     return {
       MiBps: bytes / (1024 * 1024) / (elapsed / 1000),
       cpuMs: (cpu.user + cpu.system) / 1000, p50Ms: percentile(.50), p95Ms: percentile(.95),
+      p99Ms: percentile(.99),
       peakBuffersMiB: (peak - before) / (1024 * 1024), peakBudgetMiB: peakBudget / (1024 * 1024),
       cryptoCalls: cryptoStats.calls,
       cryptoOutputMiB: cryptoStats.output / (1024 * 1024),
@@ -311,6 +312,7 @@ for (const [name, spec] of selected) {
       const round = n => Number(n.toFixed(3));
       return [metric, [round(values[(values.length - 1) / 2]), round(values[0]), round(values.at(-1))]];
     }));
-    console.log(JSON.stringify({ name, variant, medianMinMax: summary }));
+    console.log(JSON.stringify({ name, variant, medianMinMax: summary,
+      ...(process.argv.includes('--samples') && { rows }) }));
   }
 }
