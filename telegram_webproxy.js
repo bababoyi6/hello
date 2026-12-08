@@ -1673,7 +1673,8 @@ class Lane {
 
   async writePackets(bytes) {
     const assembly = this.packets;
-    const ends = [];
+    // Only KWS needs individual packet boundaries when sending a batch.
+    const ends = this.directTCP ? null : [];
     for (let offset = 0; offset < bytes.length;) {
       const size = assembly.pending ? 0 : packetSize(bytes, offset, assembly.mode);
       if (!size || size > bytes.length - offset) {
@@ -1684,24 +1685,26 @@ class Lane {
         if (part.packet) {
           clearTimeout(this.packetTimer);
           this.packetTimer = null;
-          try { await this.sendPackets(part.packet, [part.packet.length]); }
+          try { await this.sendPackets(part.packet, ends && [part.packet.length]); }
           finally { this.budget.release(part.packet.length); }
         }
         continue;
       }
       const start = offset;
       offset += size;
-      ends[0] = size;
+      let packets = 1;
+      if (ends) ends[0] = size;
       const limit = packLimit(size);
-      while (offset < bytes.length && ends.length < 128 && offset - start < limit) {
+      while (offset < bytes.length && packets < 128 && offset - start < limit) {
         const next = packetSize(bytes, offset, assembly.mode);
         if (!next || next > bytes.length - offset || offset - start + next > limit) break;
         offset += next;
-        ends.push(offset - start);
+        packets++;
+        ends?.push(offset - start);
       }
       const whole = start === 0 && offset === bytes.length;
       await this.sendPackets(whole ? bytes : bytes.subarray(start, offset), ends, whole);
-      ends.length = 0;
+      if (ends) ends.length = 0;
     }
   }
 

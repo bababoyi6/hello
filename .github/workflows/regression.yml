@@ -39,11 +39,8 @@ jobs:
       - run: node --check telegram_webproxy.js
       - run: npm test
       - run: npm run test:runtime
-      - name: Verify the published snapshot and rebuild the single-file candidate
-        run: |
-          node --input-type=module -e "import {createHash} from 'node:crypto'; import {readFileSync} from 'node:fs'; if (createHash('sha256').update(readFileSync('release/telegram_webproxy.js')).digest('hex') !== '6b7f6a85b900cccc6aaef11e2b00f29113f89c90b7412af5ab8f8de2a250d416') throw Error('Published V0 differs from its fixed snapshot');"
-          node scripts/build-release.mjs
-          node scripts/build-release.mjs --check=dist/release/telegram_webproxy.js
+      - name: Verify the published single-file build
+        run: node scripts/build-release.mjs --check
       - run: node scripts/test-release.mjs
       - run: node experiments/isolate-boundary.mjs
       - name: Verify bulk and concurrent transfers
