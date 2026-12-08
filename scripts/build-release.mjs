@@ -92,7 +92,9 @@ for (const { start, end } of declarations.toReversed()) source = source.slice(0,
 
 // Keep the Worker control flow as it appears in the readable build.
 const { code } = await minify(source, {
-  module: true, compress: false, mangle: { reserved: ['dashboardSeed', 'ProxySeedStore'] }, format, sourceMap: false,
+  module: true, compress: false,
+  mangle: process.argv.includes('--preserve-worker-names') ? false : { reserved: ['dashboardSeed', 'ProxySeedStore'] },
+  format, sourceMap: false,
 });
 const minified = JSON.stringify(license) + ';' + flattenTemplates(code, 'module');
 verifyModule(minified);
