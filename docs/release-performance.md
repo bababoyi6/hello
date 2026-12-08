@@ -246,3 +246,5 @@ GitHub Actions 在独立测试分支以 Node 24.22.3 分别运行了 Ubuntu 和 
 四次都校验了 4,105,175,040 字节，分别完成 40,960 次交易并回收 16 条 Lane。应用缓冲峰值约 6.14 MiB，活动 Lane 和记账缓冲最终均为零。两轮 RSS 和 `ArrayBuffer` 峰值的增幅都低于 5% 调查线。等工作量的进程 CPU 分别降低 3.1% 和 21.4%，GC 后 `ArrayBuffer` 均为 4,421,303 字节。
 
 分片媒体上传在本机另作了 31 轮最终候选对照和 31 轮同文件对照。KWS 吞吐为 332.414 → 329.889 MiB/s（−0.76%），同文件为 330.439 → 328.419 MiB/s（−0.61%）。TCP 吞吐为 328.276 → 327.401 MiB/s（−0.27%），批次 P95 为 6.867 → 7.041 ms（+2.53%），同文件 P95 为 7.055 → 7.120 ms（+0.92%）。这组结果未复现 KWS 吞吐下降超过 2%，TCP 分片上传 P95 在两台环境仍有约 2.5% 的增幅。应用缓冲和加密调用次数一致。原始记录在 `dist/deep-baseline/final-preserved-fragments.log` 和 `dist/deep-baseline/final-preserved-fragments-control.log`。
+
+合并前加做 51 轮分片对照以及 51 轮旧文件自对照。KWS、TCP 吞吐分别变化 −0.55% 和 −0.06%，TCP 批次 P95 为 7.159 → 6.775 ms。旧文件自对照的 TCP 批次 P95 从 6.705 变为 7.456 ms。先前观测到的尾延迟升高未在这组复测中重现。所有轮次通过逐字节校验，应用缓冲峰值和加密调用次数一致。本地记录为 `dist/deep-baseline/premerge-fragments.log` 和 `dist/deep-baseline/premerge-fragments-control.log`。
