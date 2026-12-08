@@ -9,6 +9,24 @@ import worker, {
 } from '../telegram_webproxy.js';
 import { ENV, HELLO, HOST, ORIGIN, PROXY_SECRET, VECTOR, FakeSocket, authRequest, bridgeBoot, packet, synthetic } from './fixtures.js';
 
+it('releases the admin request reader when sender cancellation has not finished', async () => {
+  let finishCancel;
+  const cancel = vi.fn(() => new Promise(resolve => { finishCancel = resolve; }));
+  const body = new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1025)), cancel });
+  const request = new Request(ORIGIN + '/admin', {
+    method: 'POST', body, duplex: 'half', headers: {
+      Origin: ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '192.0.2.37',
+    },
+  });
+  try {
+    expect((await worker.fetch(request, ENV)).status).toBe(401);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(request.body.locked).toBe(false);
+  } finally {
+    finishCancel?.();
+  }
+});
+
 it('allows password setup and keeps portal sessions separate from stable proxy credentials', async () => {
   const password = '本地 notebook lantern 2026';
   const env = { ...ENV, p: password };

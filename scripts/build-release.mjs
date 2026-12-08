@@ -12,10 +12,11 @@ import './node-sockets.mjs';
 
 const root = new URL('../', import.meta.url);
 const generated = new URL('telegram_webproxy.js', root);
+const releaseProfile = 'selective-local';
 const profile = process.argv.find(arg => arg.startsWith('--profile='))?.slice(10) ??
-  (process.argv.includes('--mangle-worker-names') ? 'full' : 'v0');
-assert.ok(['v0', 'v1', 'v2', 'v3', 'v4', 'v5', 'full'].includes(profile), 'Unknown release profile');
-const output = profile === 'v0' || process.argv.includes('--mangle-worker-names') ?
+  (process.argv.includes('--mangle-worker-names') ? 'full' : releaseProfile);
+assert.ok(['v0', 'v1', 'v2', 'v3', 'v4', 'v5', 'full', releaseProfile].includes(profile), 'Unknown release profile');
+const output = profile === releaseProfile || process.argv.includes('--mangle-worker-names') ?
   'dist/release/telegram_webproxy.js' : `dist/release-candidates/${profile}.js`;
 const oneLine = /[\r\n\u2028\u2029]/;
 const license = 'SPDX-License-Identifier: GPL-3.0-only';
@@ -101,6 +102,9 @@ for (const { start, end } of declarations.toReversed()) source = source.slice(0,
 const reserved = ['dashboardSeed', 'ProxySeedStore'];
 const hot = new Set(['Lane', 'Queue', 'TCPPeer', 'PacketAssembly', 'createCTR', 'advanceCounter',
   'encodeFrame', 'encodeDataBatch', 'writeFrame', 'visitFrames', 'packetSize', 'binary', 'view']);
+const selectiveLocal = profile === 'selective-local';
+const hotDeclarations = code => parse(code, syntax).body
+  .flatMap(node => node.declarations ?? [node]).filter(node => hot.has(node.id?.name));
 if (profile === 'v2' || profile === 'v5') {
   // Reserving an identifier also preserves uses of the same spelling in
   // unrelated scopes. This errs on the side of limiting the transformation.
@@ -112,12 +116,7 @@ if (profile === 'v2' || profile === 'v5') {
       } else if (value?.type) collect(value);
     }
   };
-  for (const node of parse(source, syntax).body) {
-    if (hot.has(node.id?.name)) collect(node);
-    for (const declaration of node.declarations ?? []) {
-      if (hot.has(declaration.id?.name)) collect(declaration);
-    }
-  }
+  for (const node of hotDeclarations(source)) collect(node);
 }
 
 async function compileWorker() {
@@ -137,13 +136,31 @@ async function compileWorker() {
   return minify(source, {
     module: true, compress: profile === 'v5' ? { defaults: false, dead_code: true } : false,
     keep_fnames: keepNames, keep_classnames: keepNames,
-    mangle: profile === 'v0' ? false : { reserved, ...(profile === 'v1' && { module: false, toplevel: false }) },
+    mangle: profile === 'v0' ? false : {
+      reserved, ...((selectiveLocal || profile === 'v1') && { module: false, toplevel: false }),
+    },
     format, sourceMap: false,
   });
 }
 
 const { code } = await compileWorker();
-const minified = JSON.stringify(license) + ';' + flattenTemplates(code.trim(), 'module');
+let workerCode = flattenTemplates(code.trim(), 'module');
+if (selectiveLocal) {
+  const plain = await minify(source, { module: true, compress: false, mangle: false, format });
+  const plainCode = flattenTemplates(plain.code.trim(), 'module');
+  const reference = hotDeclarations(plainCode);
+  const renamed = hotDeclarations(workerCode);
+  assert.equal(reference.length, hot.size, 'Transport declaration missing from the compiler check');
+  assert.deepEqual(renamed.map(node => node.id.name), reference.map(node => node.id.name));
+  // Local mangling leaves module bindings intact. Restore the original
+  // formatted transport declarations without touching their callers.
+  for (let i = renamed.length - 1; i >= 0; i--) {
+    const { start, end } = renamed[i];
+    const original = reference[i];
+    workerCode = workerCode.slice(0, start) + plainCode.slice(original.start, original.end) + workerCode.slice(end);
+  }
+}
+const minified = JSON.stringify(license) + ';' + workerCode;
 verifyModule(minified);
 const original = await import(generated);
 const release = await import('data:text/javascript;base64,' + Buffer.from(minified).toString('base64'));
@@ -164,11 +181,12 @@ assert.deepEqual(await welcomePage(release.default), await welcomePage(original.
 
 const file = Buffer.from(minified);
 const artifact = new URL(output, root);
+const check = process.argv.find(arg => arg.startsWith('--check='));
+if (check || process.argv.includes('--check')) {
+  const expected = check ? check.slice('--check='.length) : new URL('release/telegram_webproxy.js', root);
+  assert.deepEqual(file, readFileSync(expected), 'Worker differs from the requested build reference');
+}
 mkdirSync(new URL('.', artifact), { recursive: true });
 writeFileSync(artifact, file);
 assert.deepEqual(readFileSync(artifact), file);
-if (process.argv.includes('--check')) {
-  assert.equal(profile, 'v0', '--check is only available for the default profile');
-  assert.deepEqual(file, readFileSync(new URL('release/telegram_webproxy.js', root)), 'Published Worker differs from the default build');
-}
 console.log(`${createHash('sha256').update(file).digest('hex')}  ${output} (${file.length} bytes)`);

@@ -81,20 +81,22 @@ export async function obfuscationCipher(head, secret, reverse = false) {
 }
 
 export function readHead(head) {
-  const tag = view(head).getUint32(56, true);
+  const header = view(head);
+  const tag = header.getUint32(56, true);
   const mode = tag === 0xefefefef ? 0xef : tag === 0xeeeeeeee ? 0xee : tag === 0xdddddddd ? 0xdd : 0;
-  const dc = view(head).getInt16(60, true);
+  const dc = header.getInt16(60, true);
   if (!mode || Math.abs(dc) < 1 || Math.abs(dc) > 5) throw new LaneFault('obfuscation');
   return { mode, dc: Math.abs(dc), media: dc < 0 };
 }
 
+const forbiddenHeadPrefixes = [0x48454144, 0x504f5354, 0x47455420, 0x4f505449, 0xeeeeeeee, 0xdddddddd, 0x16030102];
+
 export function makeHead({ mode, dc, media }) {
   const head = new Uint8Array(64);
   const header = view(head);
-  const forbidden = [0x48454144, 0x504f5354, 0x47455420, 0x4f505449, 0xeeeeeeee, 0xdddddddd, 0x16030102];
   do {
     crypto.getRandomValues(head);
-  } while (head[0] === 0xef || forbidden.includes(header.getUint32(0)) || !header.getUint32(4));
+  } while (head[0] === 0xef || forbiddenHeadPrefixes.includes(header.getUint32(0)) || !header.getUint32(4));
   head.fill(mode, 56, 60);
   header.setInt16(60, media ? -dc : dc, true);
   return head;

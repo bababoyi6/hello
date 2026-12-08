@@ -102,8 +102,10 @@ jobs:
           release=dist/release/telegram_webproxy.js
           file="$RUNNER_TEMP/hello-benchmark-baseline.js"
           if [[ "$COMPARE_WORKER_NAMES" == true ]]; then
+            node scripts/build-release.mjs --profile=v0
             node scripts/build-release.mjs --profile=full
             file=dist/release-candidates/full.js
+            release=dist/release-candidates/v0.js
           else
             baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
             git show "$baseline:release/telegram_webproxy.js" > "$file"
@@ -130,16 +132,14 @@ jobs:
         shell: bash
         run: |
           npm ci
-          node scripts/build-release.mjs --check
+          node scripts/build-release.mjs
+          node scripts/build-release.mjs --check=dist/release/telegram_webproxy.js
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
           mkdir -p dist/deep-audit
           git show "$baseline:release/telegram_webproxy.js" > dist/deep-audit/V0.js
           node scripts/build-release.mjs --profile=full
           node scripts/build-release.mjs --profile=v1
-          git apply experiments/source-performance.patch experiments/source-cleanup.patch
-          node scripts/build-source.mjs
-          node scripts/build-release.mjs
-          mv dist/release/telegram_webproxy.js dist/release-candidates/source.js
+          cp dist/release/telegram_webproxy.js dist/release-candidates/source.js
       - name: Paired cold starts and verified KWS/TCP transfers
         shell: bash
         run: |

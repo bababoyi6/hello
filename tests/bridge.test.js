@@ -97,7 +97,8 @@ it.each([
   expect(injected.onmessage).toBeNull();
 });
 
-async function bridgeFixture({ broken = [], hello = true, renew = () => new Response(null, { status: 503 }) } = {}) {
+async function bridgeFixture({ broken = [], hello = true, initialDelay = 0, create,
+  renew = () => new Response(null, { status: 503 }) } = {}) {
   const response = await worker.fetch(new Request(ORIGIN + '/?bridge=' + VECTOR), ENV);
   const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(await response.text())[1];
   vi.useFakeTimers();
@@ -133,11 +134,13 @@ async function bridgeFixture({ broken = [], hello = true, renew = () => new Resp
     addEventListener(name, listener) { listeners.set(name, listener); },
     Math: Object.assign(Object.create(Math), { random: () => 0 }),
     Date,
-    performance: { now: () => Date.now() - epoch },
+    performance: { now: () => initialDelay + Date.now() - epoch },
     WebSocket: BrowserSocket,
     async fetch(url, options) {
       calls.push(options);
-      return url.endsWith('/renew') ? renew(options) : new Response(null, { status: 204 });
+      if (url.endsWith('/renew')) return renew(options);
+      if (options.method === 'POST' && create) return create(options);
+      return new Response(null, { status: 204 });
     },
   });
   const send = data => injected.onmessage?.({ data });
@@ -154,6 +157,77 @@ async function bridgeFixture({ broken = [], hello = true, renew = () => new Resp
     active: () => typeof injected.onmessage === 'function',
   };
 }
+
+it('skips idle sockets in the common case and samples actual queues near the aggregate cap', async () => {
+  const b = await bridgeFixture();
+  const ids = Array.from({ length: 18 }, (_, i) => i + 1);
+  b.open(...ids);
+  const reads = new Map();
+  const step = 1024 * 1024;
+  try {
+    for (const [id, socket] of b.sockets) {
+      socket.open();
+      let queued = 0;
+      Object.defineProperty(socket, 'bufferedAmount', {
+        get() { reads.set(id, (reads.get(id) ?? 0) + 1); return queued; },
+        set(value) { queued = value; },
+      });
+      socket.send = value => { queued += value.byteLength; };
+    }
+    const frame = encodeFrame(2, 1, new Uint8Array(step - 8));
+    const header = new DataView(frame.buffer);
+    b.send(frame.buffer);
+    expect([...reads.keys()]).toEqual([1]);
+    b.send(frame.buffer);
+    for (const id of ids.slice(1, 16)) {
+      header.setUint32(0, 0x02000000 + id);
+      b.send(frame.buffer);
+      b.send(frame.buffer);
+    }
+    header.setUint32(0, 0x02000000 + 17);
+    b.send(frame.buffer);
+    expect(b.localCloses()).toEqual([17]);
+    expect(reads.get(18)).toBeGreaterThan(0);
+
+    b.sockets.get(1).bufferedAmount = 0;
+    header.setUint32(0, 0x02000000 + 18);
+    b.send(frame.buffer);
+    expect(b.sockets.get(18).bufferedAmount).toBe(step);
+    expect(b.localCloses()).toEqual([17]);
+    expect(b.globalCloses()).toBe(0);
+  } finally {
+    b.cleanup();
+  }
+});
+
+it.each(['split', 'short', 'extra'])('bounds the fallback WELCOME stream (%s)', async mode => {
+  const frame = encodeFrame(17, 0);
+  let cancelled;
+  const cancel = vi.fn(() => new Promise(resolve => { cancelled = resolve; }));
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(frame.subarray(0, 3));
+      if (mode !== 'short') controller.enqueue(frame.subarray(3));
+      if (mode === 'extra') controller.enqueue(Uint8Array.of(0));
+      else controller.close();
+    },
+    cancel,
+  }), { headers: {
+    'X-Carrier-Mode': 'websocket-lanes', 'X-Session-Renewal': 'A'.repeat(43),
+    'X-Session-Token': 'A'.repeat(43), 'X-Session-TTL': '300',
+  } });
+  const b = await bridgeFixture({ initialDelay: 82_000, create: () => response });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(response.body.locked).toBe(false);
+    expect(b.messages.some(value => value instanceof ArrayBuffer)).toBe(mode === 'split');
+    expect(b.globalCloses()).toBe(mode === 'split' ? 0 : 1);
+    expect(cancel).toHaveBeenCalledTimes(mode === 'extra' ? 1 : 0);
+  } finally {
+    cancelled?.();
+    b.cleanup();
+  }
+});
 
 it('isolates a new lane timeout, constructor failure and abnormal close from working traffic', async () => {
   const b = await bridgeFixture({ broken: [3] });
