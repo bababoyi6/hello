@@ -4,7 +4,7 @@
 
 ## 怎么装
 
-1. 打开[单行版 JS](https://raw.githubusercontent.com/bababoyi6/hello/main/release/telegram_webproxy.js)，整份复制到新建的 Cloudflare Worker，保存并部署。
+1. 打开[单行版 JS 文件页](./release/telegram_webproxy.js)，点 **Raw 右边的复制图标**（Copy raw file）。把复制好的完整代码粘到新建的 Cloudflare Worker，再保存并部署。
 2. 在 Worker 的设置里添加一个名为 `p` 的 **Secret**，用至少 16 个字符的随机密码，保存后重新部署。
 3. 给 Worker 绑定自定义域名。打开 `https://你的域名/admin`，用 `p` 登录，点「一键复制」，把链接在 Telegram 里打开并启用。
 
