@@ -236,6 +236,31 @@ it('does not read beyond available downstream credit and releases an interrupted
   expect(socket.readable.locked || socket.writable.locked).toBe(false);
 });
 
+it('keeps the TCP packet batch size and stream bytes across the 128-packet limit', async () => {
+  const { socket, written } = socketFixture();
+  const fixture = transportFixture(0xdd, 2);
+  const client = new FakeSocket();
+  const group = syntheticGroup();
+  const lane = new Lane(client, 1, fixture.secret, group, createTCPEngine(() => socket));
+  const packets = Array.from({ length: 129 }, (_, i) => packet(Buffer.alloc(12, i)));
+  const payload = Buffer.concat(packets);
+  lane.attach();
+  try {
+    client.receive(encodeFrame(1, 1));
+    client.receive(encodeFrame(2, 1, Buffer.concat([fixture.wire, fixture.toWorker.update(payload)])));
+    await until(() => written.length >= 3);
+
+    const forward = independentCTR(written[0]);
+    forward.update(written[0]);
+    expect(written.slice(1).map(chunk => chunk.length)).toEqual([128 * packets[0].length, packets[128].length]);
+    expect(forward.update(Buffer.concat(written.slice(1)))).toEqual(payload);
+  } finally {
+    client.close();
+  }
+  await until(() => !lane.upBusy && group.bytes === 0);
+  expect(socket.close).toHaveBeenCalledOnce();
+});
+
 it('closes a failed TCP stream without replay and remembers it for the next lane', async () => {
   const write = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('write failed'));
   const { socket, written } = socketFixture({ write });

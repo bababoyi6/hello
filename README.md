@@ -12,4 +12,4 @@
 
 更新时替换整份 JS。域名和 `p` 保持原样，之前的代理链接就能继续用。要回滚，在 Worker 的 **Deployments** 里选回前一版。
 
-[源码](./src) · [测试和性能结果](./docs/release-performance.md) · [许可证](./LICENSE)
+[源码](./src) · [发布验证](./docs/release-performance.md) · [优化记录与回滚](./docs/optimization-resume.md) · [许可证](./LICENSE)
