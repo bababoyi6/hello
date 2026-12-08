@@ -15,6 +15,10 @@ on:
         description: Repeat only the equal-load memory comparison in both orders
         type: boolean
         default: false
+      compare_worker_names:
+        description: Compare compact builds with and without Worker identifier shortening in the memory check
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,12 +90,19 @@ jobs:
           node benchmarks/stability.mjs --seconds=120 --lanes=32 --fragmented-media "--against-file=$release"
       - name: Repeat memory comparison with equal data and reversed execution order
         if: inputs.memory_check
+        env:
+          COMPARE_WORKER_NAMES: ${{ inputs.compare_worker_names }}
         shell: bash
         run: |
-          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
-          file="$RUNNER_TEMP/hello-benchmark-baseline.js"
-          git show "$baseline:telegram_webproxy.js" > "$file"
           release=dist/release/telegram_webproxy.js
+          file="$RUNNER_TEMP/hello-benchmark-baseline.js"
+          if [[ "$COMPARE_WORKER_NAMES" == true ]]; then
+            cp "$release" "$file"
+            node scripts/build-release.mjs --preserve-worker-names
+          else
+            baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+            git show "$baseline:telegram_webproxy.js" > "$file"
+          fi
           for candidate in "$file" "$release" "$release" "$file"; do
             node --expose-gc benchmarks/stability.mjs --passes=1280 --lanes=32 --fragmented-media "--against-file=$candidate"
           done
