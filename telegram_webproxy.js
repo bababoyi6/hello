@@ -22,6 +22,7 @@ const FAST_TICKET_LIFETIME = 90, PORTAL_LIFETIME = 30 * 60;
 const MAX_SID = 0xffffff;
 const SESSION_EXPIRED_CLOSE = 4001;
 const ADMIN_BODY_LIMIT = 1024;
+const FIRST_RESPONSE_MS = 5000;
 const EMPTY = new Uint8Array(0);
 const textEncoder = new TextEncoder();
 const subtle = crypto.subtle;
@@ -1214,6 +1215,8 @@ class Lane {
   openTimer = null;
   expiryTimer = null;
   packetTimer = null;
+  responseTimer = null;
+  firstResponse = 'unsent';
   nativeTimer = null;
   peerDrainTimer = null;
   nativeBytes = [0, 0];
@@ -1525,7 +1528,9 @@ class Lane {
         wire = await this.peerWrite(bytes);
       }
       if (this.directTCP) {
+        if (this.firstResponse === 'unsent') this.firstResponse = 'waiting';
         await this.writeTCP(peer, wire);
+        this.armResponseTimer();
         return;
       }
       let start = 0;
@@ -1533,12 +1538,23 @@ class Lane {
         this.assertSocket(peer);
         if (congested(peer, end - start)) await this.drain(peer, end - start);
         // Each KWS message is a complete MTProto transport packet.
+        if (this.firstResponse === 'unsent') this.firstResponse = 'waiting';
         this.writeNative(peer, start === 0 && end === wire.length ? wire : wire.subarray(start, end));
+        this.armResponseTimer();
         start = end;
       }
     } finally {
       this.budget.release(reserve);
     }
+  }
+
+  armResponseTimer() {
+    // A TCP reply can arrive while the first native write is settling.
+    if (this.ended || this.firstResponse !== 'waiting' || this.responseTimer !== null) return;
+    this.responseTimer = setTimeout(() => {
+      this.peer?.markUnresponsive?.();
+      this.stop('first-response-timeout');
+    }, FIRST_RESPONSE_MS);
   }
 
   async pumpUp() {
@@ -1601,6 +1617,11 @@ class Lane {
       if (data.length + this.down.bytes > MAX_PACKET + WINDOW || this.down.length >= 512) throw new LaneFault('queue');
       this.budget.hold(data.length + 256);
       upstreamBytes += data.length;
+      if (this.firstResponse === 'waiting') {
+        this.firstResponse = 'received';
+        clearTimeout(this.responseTimer);
+        this.responseTimer = null;
+      }
       if (!this.firstUpstream) {
         observeTiming(timings.firstUpstream, Date.now() - this.openedAt);
         this.firstUpstream = true;
@@ -1797,10 +1818,11 @@ class Lane {
     clearTimeout(this.openTimer);
     clearTimeout(this.expiryTimer);
     clearTimeout(this.packetTimer);
+    clearTimeout(this.responseTimer);
     clearTimeout(this.nativeTimer);
     clearTimeout(this.peerDrainTimer);
     this.openTimer = this.expiryTimer = this.packetTimer = this.nativeTimer = null;
-    this.peerDrainTimer = null;
+    this.peerDrainTimer = this.responseTimer = null;
     this.budget.release(this.nativeBytes[0] + this.nativeBytes[1]);
     this.nativeBytes.fill(0);
     this.controller.abort();
@@ -1840,9 +1862,11 @@ function runBridge(origin, fast, bootstrap) {
   const lanes = new Map(), used = new Set();
   const lifetime = new AbortController();
   const rejected = Symbol();
+  // Allow the Worker its 12-second upstream startup and 5-second reply deadline.
+  const firstDataMs = 20000;
   const fragment = /^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1];
   try { history.replaceState(null, '', location.pathname); } catch {}
-  let port, started = false, ready = false, closed = false, failing = false, status;
+  let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
   let startupDeadline = 0, startupTimer;
   let ticket = '', grant = '', until = 0, renewal;
   let pendingBytes = 0, pendingItems = 0;
@@ -1888,6 +1912,7 @@ function runBridge(origin, fast, bootstrap) {
     lanes.delete(lane.id);
     clearTimeout(lane.timer);
     clearTimeout(lane.handshake);
+    clearTimeout(lane.firstTimer);
     pendingBytes -= lane.bytes;
     pendingItems -= lane.queue.length - lane.head;
     lane.queue.length = lane.bytes = lane.head = 0;
@@ -1906,10 +1931,10 @@ function runBridge(origin, fast, bootstrap) {
     }
   }
 
-  function laneFailed(lane) {
+  function laneFailed(lane, notified = false) {
     if (closed || lane.done) return;
-    const lastStartupLane = startupDeadline && lanes.size === 1;
-    finish(lane, !lastStartupLane);
+    const lastStartupLane = !delivered && lanes.size === 1 && (startupDeadline || lane.firstTimer !== undefined);
+    finish(lane, !lastStartupLane && !notified);
     if (lastStartupLane) fail();
   }
 
@@ -2056,6 +2081,10 @@ function runBridge(origin, fast, bootstrap) {
       }
       ws.send(data);
       progressed = true;
+      if (lane.firstBusinessEnd && last >= lane.firstBusinessEnd) {
+        lane.firstBusinessEnd = 0;
+        lane.firstTimer = setTimeout(() => laneFailed(lane), firstDataMs);
+      }
       pendingItems -= last - lane.head;
       pendingBytes -= length;
       lane.bytes -= length;
@@ -2069,6 +2098,7 @@ function runBridge(origin, fast, bootstrap) {
     }
     if (lane.head >= 128 && lane.head * 2 >= lane.queue.length) {
       lane.queue.splice(0, lane.head);
+      if (lane.firstBusinessEnd) lane.firstBusinessEnd -= lane.head;
       lane.head = 0;
     }
     const blocked = socketBuffer(ws) > 2097152 - lane.queue[lane.head].byteLength;
@@ -2117,20 +2147,26 @@ function runBridge(origin, fast, bootstrap) {
       ws.onmessage = event => {
         if (closed || lane.done || lane.socket !== ws) return;
         try {
-          let ended = false;
+          let ended = false, hasData = false;
           let boundaries;
           eachFrame(event.data, (type, id, length, start, end, view) => {
             if (id !== lane.id || ended) throw Error();
             if (port.postFrames && (start || end < event.data.byteLength)) (boundaries ??= []).push(end);
             if (type === 3 && !length) ended = true;
-            else if (type === 2 && length) return;
+            else if (type === 2 && length) hasData = true;
             else if (type === 4 && length === 4 && view.getUint32(start + 8)) return;
             else throw Error();
           });
           noteTraffic(0, event.data.byteLength);
           if (boundaries) port.postFrames(event.data, boundaries);
           else port.postMessage(event.data, [event.data]);
-          if (ended) finish(lane, false);
+          if (hasData && !lane.received) {
+            delivered = lane.received = true;
+            clearTimeout(lane.firstTimer);
+            lane.firstTimer = undefined;
+            lane.firstBusinessEnd = 0;
+          }
+          if (ended) laneFailed(lane, true);
         } catch { fail(); }
       };
       ws.onclose = event => {
@@ -2155,7 +2191,7 @@ function runBridge(origin, fast, bootstrap) {
       if (type === 1 && !length) {
         if (lane || used.has(id) || lanes.size >= 128 || used.size >= 4096) throw Error();
         used.add(id);
-        lane = { id, head: 0, bytes: 0, queue: [], socket: null };
+        lane = { id, head: 0, bytes: 0, initialBytes: 0, firstBusinessEnd: 0, queue: [], socket: null };
         lanes.set(id, lane);
       } else if (type === 3 && !length) {
         if (lane) finish(lane, false);
@@ -2174,6 +2210,10 @@ function runBridge(origin, fast, bootstrap) {
       pendingItems++;
       lane.bytes += size;
       lane.queue.push(start === 0 && end === buffer.byteLength ? buffer : buffer.slice(start, end));
+      if (type === 2 && !lane.received && lane.initialBytes <= 64) {
+        lane.initialBytes += length;
+        if (lane.initialBytes > 64) lane.firstBusinessEnd = lane.queue.length;
+      }
       touched.add(lane);
     });
     for (const lane of touched) {

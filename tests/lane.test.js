@@ -30,6 +30,35 @@ function frames(socket, type) {
   return output;
 }
 
+it('times out a silent KWS peer only after forwarding the complete first business packet', async () => {
+  const fixture = transportFixture();
+  const peer = new FakeSocket();
+  vi.useFakeTimers();
+  const { lane, client, group } = laneOf(1, fixture, async () => peer);
+  try {
+    client.receive(encodeFrame(2, 1, fixture.wire));
+    await vi.waitFor(() => expect(peer.sent).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(6000);
+    const payload = fixture.toWorker.update(packet(Buffer.alloc(16, 42)));
+    client.receive(encodeFrame(2, 1, payload.subarray(0, 4)));
+    await vi.waitFor(() => expect(lane.packets.pending).toBe(true));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(lane.ended).toBe(false);
+    expect(peer.sent).toHaveLength(1);
+    client.receive(encodeFrame(2, 1, payload.subarray(4)));
+    await vi.waitFor(() => expect(peer.sent).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(lane.ended).toBe(true);
+    expect(peer.readyState).toBe(3);
+    expect(frames(client, 3)).toHaveLength(1);
+    expect(peer.sent).toHaveLength(2);
+  } finally {
+    client.close();
+    vi.useRealTimers();
+  }
+  await until(() => group.bytes === 0);
+});
+
 it.each([0xef, 0xee, 0xdd])('transcodes bidirectionally and preserves one KWS message per packet (%s)', async mode => {
   const fixture = transportFixture(mode);
   const peer = new FakeSocket();

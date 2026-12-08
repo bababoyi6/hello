@@ -213,6 +213,51 @@ it('forwards a backend CLOSE and ignores the following socket-close event', asyn
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it.each(['worker close', 'missing worker close'])('ends a silent first connection (%s)', async failure => {
+  const b = await bridgeFixture();
+  try {
+    b.open(1);
+    const ws = b.sockets.get(1);
+    ws.open();
+    b.send(encodeFrame(2, 1, new Uint8Array(64)).buffer);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(b.globalCloses()).toBe(0);
+    b.send(encodeFrame(2, 1, new Uint8Array(12)).buffer);
+    ws.onmessage({ data: encodeFrame(4, 1, Uint8Array.of(0, 0, 0, 12)).buffer });
+    if (failure === 'worker close') {
+      ws.onmessage({ data: encodeFrame(3, 1).buffer });
+    } else {
+      await vi.advanceTimersByTimeAsync(19999);
+      expect(b.globalCloses()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(b.globalCloses()).toBe(1);
+    expect(ws.readyState).toBe(3);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    b.cleanup();
+  }
+});
+
+it('keeps a healthy sibling and clears its first-response deadline', async () => {
+  const b = await bridgeFixture();
+  try {
+    b.open(1, 2);
+    for (const ws of b.sockets.values()) ws.open();
+    for (const id of [1, 2]) b.send(encodeFrame(2, id, new Uint8Array(76)).buffer);
+    const healthy = b.sockets.get(2);
+    const reply = encodeFrame(2, 2, Uint8Array.of(1)).buffer;
+    healthy.onmessage({ data: reply });
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(b.localCloses()).toEqual([1]);
+    expect(b.globalCloses()).toBe(0);
+    expect(b.messages).toContain(reply);
+    expect(healthy.readyState).toBe(1);
+  } finally {
+    b.cleanup();
+  }
+});
+
 it('keeps Bridge queue caps when a WebView reports an invalid native buffer size', async () => {
   const b = await bridgeFixture();
   try {

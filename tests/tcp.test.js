@@ -236,3 +236,49 @@ it('closes a failed TCP stream without replay and remembers it for the next lane
   expect(await dial({ dc: 3, media: false }, new AbortController().signal)).toBeInstanceOf(FakeSocket);
   expect(kws).toHaveBeenCalledOnce();
 });
+
+it.each([false, true])('bounds the first TCP reply after the write settles (early reply: %s)', async earlyReply => {
+  const payload = packet(Buffer.alloc(16, 40));
+  let releaseWrite;
+  const pending = new Promise(resolve => { releaseWrite = resolve; });
+  const write = vi.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(pending);
+  const { socket, written, receive } = socketFixture({ write });
+  const kws = vi.fn(() => new FakeSocket());
+  const dial = createUpstreamDial(createTCPEngine(() => socket), kws);
+  const fixture = transportFixture(0xdd, 3);
+  const client = new FakeSocket();
+  const group = syntheticGroup();
+  const lane = new Lane(client, 1, fixture.secret, group, dial);
+  vi.useFakeTimers();
+  try {
+    lane.attach();
+    client.receive(encodeFrame(1, 1));
+    client.receive(encodeFrame(2, 1, Buffer.concat([fixture.wire, fixture.toWorker.update(payload)])));
+    await vi.waitFor(() => expect(written).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(lane.ended).toBe(false);
+    if (earlyReply) {
+      const reply = Buffer.from('reply during write');
+      receive(independentCTR(written[0], null, true).update(reply));
+      await vi.waitFor(() => expect(downstream(client, 2)).toHaveLength(reply.length));
+      expect(fixture.fromWorker.update(downstream(client, 2))).toEqual(reply);
+    }
+    releaseWrite();
+    await vi.waitFor(() => expect(lane.upBusy).toBe(false));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(lane.ended).toBe(!earlyReply);
+    expect(written).toHaveLength(2);
+    expect(kws).not.toHaveBeenCalled();
+    if (!earlyReply) {
+      expect(client.sent.some(bytes => bytes[0] === 3)).toBe(true);
+      expect(socket.close).toHaveBeenCalledOnce();
+      expect(await dial({ dc: 3, media: false }, new AbortController().signal)).toBeInstanceOf(FakeSocket);
+      expect(kws).toHaveBeenCalledOnce();
+    }
+  } finally {
+    releaseWrite();
+    client.close();
+    vi.useRealTimers();
+  }
+  await until(() => group.bytes === 0);
+});
