@@ -11,6 +11,7 @@ const ORIGINAL = 'e565c57ff58656fd544755f67e1c266148c0b88f';
 const candidatePath = flag('candidate');
 const candidateURL = candidatePath ? pathToFileURL(candidatePath) : new URL('../telegram_webproxy.js', import.meta.url);
 const countCopies = process.argv.includes('--copy-stats');
+const compare = reference();
 const copies = { calls: 0, bytes: 0 };
 if (countCopies) {
   // Shadow only this module's Uint8Array. Count explicit .set calls in the
@@ -29,15 +30,14 @@ function moduleSource(source) {
   return 'data:text/javascript;base64,' + Buffer.from(prefix + source).toString('base64');
 }
 const { Lane, encodeFrame, visitFrames, createTCPEngine = experimentalTCP } =
-  await import(countCopies ? moduleSource(readFileSync(candidateURL, 'utf8')) : candidateURL.href);
+  await import(compare || countCopies ? moduleSource(readFileSync(candidateURL, 'utf8')) + '#candidate' : candidateURL.href);
 const verifyPayload = process.argv.includes('--verify');
-const compare = reference();
 const baseline = compare?.id ?? null;
 let BaselineLane, baselineTCP, mkSession;
 if (compare) {
   const baselineSource = baseline === ORIGINAL ? compare.source + '\nexport { mkSession };' : compare.source;
   ({ Lane: BaselineLane, createTCPEngine: baselineTCP = experimentalTCP, mkSession } =
-    await import(moduleSource(baselineSource)));
+    await import(moduleSource(baselineSource) + '#reference'));
   if (!BaselineLane && !mkSession) throw new Error('The reference must export Lane or mkSession');
 }
 const workloads = [
@@ -288,7 +288,10 @@ async function measure(version, spec) {
   }
 }
 
-const rounds = process.argv.includes('--quick') ? 3 : 7;
+const rounds = Number(flag('rounds') ?? (process.argv.includes('--quick') ? 3 : 7));
+if (!Number.isSafeInteger(rounds) || rounds < 3 || rounds % 2 !== 1) {
+  throw new Error('--rounds must be an odd integer of at least 3');
+}
 const variants = baseline ? ['upstream', 'candidate'] : ['candidate'];
 if (process.argv.includes('--tcp')) {
   if (BaselineLane && process.argv.includes('--tcp-baseline')) variants.push('upstream-tcp');

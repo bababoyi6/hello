@@ -404,35 +404,14 @@ function lengthAllowed(headers, limit) {
 // Local admission and memory accounting. Entries never own sockets or other
 // request-scoped I/O. Every isolate can independently verify a valid ticket.
 const groups = new Map();
-const counters = Object.create(null);
-const timingBounds = [10, 25, 50, 100, 200, 400, 800, 1600, 3000, 6000];
-const newHistogram = () => new Uint32Array(timingBounds.length + 1);
-const timings = {
-  bridgeConfig: newHistogram(), bridgePage: newHistogram(), client: newHistogram(), upgrade: newHistogram(),
-  tcp: newHistogram(), kws: newHistogram(), firstUpstream: newHistogram(), firstForwarded: newHistogram(),
-  clientHead: newHistogram(), dialStart: newHistogram(), upstreamHeader: newHistogram(),
-  firstBusiness: newHistogram(), businessResponse: newHistogram(), businessForwarded: newHistogram(),
-  downCredit: newHistogram(), downSocket: newHistogram(),
-};
-const tcpStats = Array.from({ length: 5 }, () => ({
-  connected: 0, failed: 0, timeout: 0, cooldown: 0, timing: newHistogram(),
-}));
-const upstreamStats = Array.from({ length: 10 }, () => ({
-  connected: 0, failed: 0, cancelled: 0, retries: 0, timeout: 0, network: 0, http: 0, protocol: 0,
-  timing: newHistogram(),
-}));
 const dcIndex = ({ dc, media }) => (dc - 1) * 2 + Number(media);
-const responseStats = Array.from({ length: 10 }, () => Array.from({ length: 2 }, () => ({
-  success: 0, failed: 0, timeout: 0, timing: newHistogram(),
-})));
 const peerFeedback = new WeakMap();
 
 function responseLimit(history, now) {
   const delay = history.confident(now) && history.successEWMA >= 0.75 ? history.delayEWMA : 0;
   return Math.min(FIRST_RESPONSE_MAX_MS, Math.max(FIRST_RESPONSE_MS, Math.ceil(delay * 3 + 750)));
 }
-let releasedLanes = 0;
-let activeLanes = 0, queuedBytes = 0, peakQueuedBytes = 0, recordedIds = 0, nextSweep = 0;
+let activeLanes = 0, queuedBytes = 0, recordedIds = 0, nextSweep = 0;
 
 function getGroup(key, expires) {
   const time = now();
@@ -465,7 +444,6 @@ function laneBudget(group) {
       total += size;
       group.bytes += size;
       queuedBytes += size;
-      if (queuedBytes > peakQueuedBytes) peakQueuedBytes = queuedBytes;
     },
     release(size) {
       total -= size;
@@ -475,32 +453,12 @@ function laneBudget(group) {
   };
 }
 
-function increment(object, name) {
-  object[name] = Math.min((object[name] ?? 0) + 1, 0x7fffffff);
-}
-
-function count(kind) {
-  if (kind !== 'normal') increment(counters, kind);
-}
-
-function clientRtt(request) {
-  return request.cf?.clientQuicRtt ?? request.cf?.clientTcpRtt;
-}
-
-function observeTiming(histogram, milliseconds) {
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return;
-  let bucket = 0;
-  while (bucket < timingBounds.length && milliseconds > timingBounds[bucket]) bucket++;
-  if (histogram[bucket] < 0x7fffffff) histogram[bucket]++;
-}
-
 function createWorker(dial = dialUpstream, directTCP = false) {
   return {
     async fetch(request, env) {
       try {
         return await route(request, env, dial, directTCP);
       } catch {
-        count('request');
         return unavailable();
       }
     },
@@ -577,10 +535,7 @@ async function routePortal(request, env, url, host, password) {
         !equalBytes(await passwordDigest(value), await passwordDigest(password))) {
       return loginResponse(method, '密码有误，请重试。', 401);
     }
-    const cfg = await configuration(env, host, true, password).catch(() => {
-      count('configuration-error');
-      return null;
-    });
+    const cfg = await configuration(env, host, true, password).catch(() => null);
     if (!cfg) return loginResponse(method, '页面暂时不可用。', 503);
     const token = random(32);
     view(token).setUint32(0, now() + PORTAL_LIFETIME);
@@ -640,12 +595,10 @@ async function route(request, env, dial, directTCP) {
   const password = portalPassword(env);
   if (!password) return unavailable();
 
-  const started = upgrade || capability ? Date.now() : 0;
   const cfg = await configuration(env, host, false, password);
   if (!cfg) return unavailable();
 
   if (capability) {
-    const configured = Date.now();
     if (!(await verifyBridge(cfg.bridgeKey, host, capability))) return unavailable();
     // The verified Bridge request already authenticates the client. It can
     // carry the first ticket while the bridge validates HELLO locally.
@@ -657,14 +610,11 @@ async function route(request, env, dial, directTCP) {
       issueToken(cfg, host, BOOTSTRAP, expires, id),
       sessionTickets(cfg, host, fastExpiry, id),
     ]);
-    const response = bridgeResponse(host, boot, { ticket, grant, ttl: fastExpiry - now() });
-    observeTiming(timings.bridgeConfig, configured - started);
-    observeTiming(timings.bridgePage, Date.now() - started);
-    return response;
+    return bridgeResponse(host, boot, { ticket, grant, ttl: fastExpiry - now() });
   }
   const auth = await authenticateToken(cfg, host, purpose, claims);
   if (!auth || now() >= auth.expires) return unavailable();
-  if (upgrade) return upgradeLane(request, cfg, host, upgrade, auth, started, dial, directTCP);
+  if (upgrade) return upgradeLane(cfg, host, upgrade, auth, dial, directTCP);
   const deadline = view(auth.id).getUint32(0);
   const key = groupKey(host, auth.id);
   if (method === 'DELETE') {
@@ -708,7 +658,7 @@ function parseLaneProtocol(headers) {
   return { protocol, token: match[1], sid: Number(match[2]) };
 }
 
-function upgradeLane(request, cfg, host, { protocol, sid }, auth, started, dial, directTCP) {
+function upgradeLane(cfg, host, { protocol, sid }, auth, dial, directTCP) {
   const group = getGroup(groupKey(host, auth.id), view(auth.id).getUint32(0));
   if (group?.deleted || group?.used.has(sid)) return unavailable();
   if (!group || group.used.size >= 4096 || group.active >= 64 || group.bytes >= SESSION_BUFFER_LIMIT ||
@@ -724,12 +674,9 @@ function upgradeLane(request, cfg, host, { protocol, sid }, auth, started, dial,
   try {
     lane = new Lane(server, sid, cfg.proxyKey, group, dial, { release, directTCP });
     lane.attach();
-    const response = new Response(null, { status: 101, webSocket: client, headers: {
+    return new Response(null, { status: 101, webSocket: client, headers: {
       ...noStore, 'Sec-WebSocket-Protocol': protocol, 'Sec-WebSocket-Extensions': '',
     } });
-    observeTiming(timings.client, clientRtt(request));
-    observeTiming(timings.upgrade, Date.now() - started);
-    return response;
   } catch {
     if (lane) lane.stop('attach', false);
     else {
@@ -1157,7 +1104,6 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
     if (media) return kwsDial(info, signal);
     const time = Date.now();
     if (Math.max(retryAt[index], responseRetryAt[index]) > time) {
-      increment(tcpStats[index], 'cooldown');
       return kwsDial(info, signal);
     }
     const route = routes[index];
@@ -1176,7 +1122,6 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
     return selectUpstream(methods, signal, delay);
 
     async function openTCP(child) {
-      const stats = tcpStats[index];
       const started = Date.now();
       const generation = ++generations[index];
       const cool = (outcome, elapsed) => {
@@ -1192,7 +1137,6 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           safeClose(peer);
           throw new LaneFault('tcp-cancelled');
         }
-        increment(stats, 'connected');
         const completed = Date.now();
         const elapsed = completed - started;
         if (generation >= latestDial[index]) {
@@ -1200,15 +1144,11 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           route.dial.record('success', elapsed, completed);
           retryAt[index] = 0;
         }
-        observeTiming(stats.timing, elapsed);
-        observeTiming(timings.tcp, elapsed);
         peerFeedback.set(peer, { report: cool, limit: () => responseLimit(route.response, Date.now()) });
         return peer;
       } catch (error) {
         if (child.aborted || error?.kind === 'upstream-dial-limit') throw error;
-        increment(stats, 'failed');
         const timeout = error?.kind === 'tcp-connect-timeout';
-        if (timeout) increment(stats, 'timeout');
         const completed = Date.now();
         if (generation >= latestDial[index]) {
           latestDial[index] = generation;
@@ -1232,7 +1172,6 @@ function selectUpstream(methods, signal, delay) {
       if (parallelBackups >= MAX_PARALLEL_BACKUPS) return;
       reserved = true;
       parallelBackups++;
-      count('transport-hedge');
       startBackup();
     }, delay);
     const abort = () => finish(-1, null, new LaneFault('tcp-cancelled'));
@@ -1246,16 +1185,12 @@ function selectUpstream(methods, signal, delay) {
       if (reserved) parallelBackups--;
       for (const [index, attempt] of attempts.entries()) if (index !== winner) attempt.abort();
       if (!peer) reject(error);
-      else {
-        if (winner === 1) count('transport-backup-won');
-        resolve(peer);
-      }
+      else resolve(peer);
     }
 
     function startBackup() {
       clearTimeout(timer);
       fallback = true;
-      count('transport-fallback');
       start(1);
     }
 
@@ -1286,10 +1221,7 @@ async function attemptKWS(host, attempt, fetcher, timeout, record) {
   const signal = attempt.signal;
   if (signal.aborted) return null;
   try { startDial(); }
-  catch (error) {
-    count(error.kind);
-    return null;
-  }
+  catch { return null; }
   let wake;
   const stopped = new Promise(resolve => { wake = () => resolve(null); });
   signal.addEventListener('abort', wake, { once: true });
@@ -1335,9 +1267,7 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
   if (signal.aborted) throw new LaneFault('kws-connect');
 
   const hosts = kwsHosts(info);
-  const stats = upstreamStats[dcIndex(info)];
   const order = router?.plan(info) ?? [0, 1];
-  if (order[0] === 1 && !router.canHedge(info, 0)) count('kws-cooldown-bypass');
   const attempts = [];
   const started = Date.now();
 
@@ -1349,7 +1279,6 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
       if (router && !router.canHedge(info, order[1])) return;
       parallel = true;
       parallelBackups++;
-      count('kws-parallel-backup');
       startBackup();
     }, backupDelay);
 
@@ -1367,23 +1296,15 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
         if (i !== winner) attempt.abort();
       }
       if (!socket) {
-        increment(stats, signal.aborted ? 'cancelled' : 'failed');
         reject(new LaneFault('kws-connect'));
         return;
       }
-      if (winner === 1) count('kws-backup-won');
-      increment(stats, 'connected');
-      const elapsed = Date.now() - started;
-      observeTiming(timings.kws, elapsed);
-      observeTiming(stats.timing, elapsed);
       resolve(socket);
     }
 
     function startBackup() {
       backupStarted = true;
       clearTimeout(timer);
-      count('kws-retry');
-      increment(stats, 'retries');
       start(1);
     }
 
@@ -1399,10 +1320,6 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
       const candidate = order[index];
       const record = router?.start(info, candidate);
       void attemptKWS(hosts[candidate], attempt, fetcher, Math.min(timeout, remaining), reason => {
-        if (reason) {
-          count('kws-handshake-' + reason);
-          increment(stats, reason);
-        }
         record?.(!reason, reason);
       }).then(socket => {
         pending--;
@@ -1470,9 +1387,6 @@ class Lane {
   firstDispatch = false;
   firstSentAt = null;
   responseAt = null;
-  responseOffset = 0;
-  receivedUpstream = 0;
-  forwardedUpstream = 0;
   expiryTimer = null;
   packetTimer = null;
   writeTimer = null;
@@ -1494,8 +1408,6 @@ class Lane {
     this.responseMs = options.responseMs;
     this.stallMs = options.stallMs ?? 30000;
     this.expiresAt = group.expires === undefined ? Infinity : group.expires * 1000;
-    this.openedAt = Date.now();
-    this.firstUpstream = false;
     this.firstForwarded = false;
     this.onMessage = event => this.receive(event.data);
     this.onClose = () => this.stop('normal', false);
@@ -1624,9 +1536,7 @@ class Lane {
     const clientRead = await obfuscationCipher(header, this.secret);
     const info = readHead(await clientRead(header));
     this.assertLive();
-    this.info = info;
     const head = makeHead(info);
-    observeTiming(timings.dialStart, Date.now() - this.openedAt);
     const dialing = Promise.resolve(this.dial(info, this.controller.signal));
     let peer, prepared;
     const prepare = Promise.all([
@@ -1676,7 +1586,6 @@ class Lane {
     this.phase = 'streaming';
     clearTimeout(this.openTimer);
     this.openTimer = null;
-    observeTiming(timings.upstreamHeader, Date.now() - this.openedAt);
     if (this.directTCP) void this.readTCP(peer);
   }
 
@@ -1741,7 +1650,6 @@ class Lane {
       this.head.set(raw.subarray(0, size), this.headSize);
       this.headSize += size;
       if (this.headSize < 64) return;
-      observeTiming(timings.clientHead, Date.now() - this.openedAt);
       await this.startStream();
       if (size === raw.length) return;
       raw = raw.subarray(size);
@@ -1837,7 +1745,6 @@ class Lane {
     if (this.firstSentAt !== null || this.ended) return;
     this.firstSentAt = Date.now();
     this.responseMs ??= peerFeedback.get(this.peer)?.limit() ?? FIRST_RESPONSE_MS;
-    observeTiming(timings.firstBusiness, this.firstSentAt - this.openedAt);
     if (this.responseAt !== null) this.finishResponse('success');
     else this.responseTimer = setTimeout(() => this.stop('first-response-timeout'), this.responseMs);
   }
@@ -1845,13 +1752,7 @@ class Lane {
   finishResponse(outcome) {
     clearTimeout(this.responseTimer);
     this.responseTimer = null;
-    const stats = responseStats[dcIndex(this.info)][Number(!this.directTCP)];
-    increment(stats, outcome);
     const elapsed = outcome === 'success' ? Math.max(0, this.responseAt - this.firstSentAt) : null;
-    if (elapsed !== null) {
-      observeTiming(stats.timing, elapsed);
-      observeTiming(timings.businessResponse, elapsed);
-    }
     peerFeedback.get(this.peer)?.report(outcome, elapsed);
   }
 
@@ -1927,14 +1828,8 @@ class Lane {
           this.stop('first-response-timeout');
           return;
         }
-        this.responseOffset = this.receivedUpstream;
         this.responseAt = arrived;
         if (this.firstSentAt !== null) this.finishResponse('success');
-      }
-      this.receivedUpstream += data.length;
-      if (!this.firstUpstream) {
-        observeTiming(timings.firstUpstream, Date.now() - this.openedAt);
-        this.firstUpstream = true;
       }
       this.down.add({ data, charge });
       if (!this.downBusy) return this.pumpDown();
@@ -1945,29 +1840,16 @@ class Lane {
 
   async waitForCredit() {
     let timer;
-    const started = Date.now();
     try {
       await new Promise((resolve, reject) => {
         this.creditWake = resolve;
         timer = setTimeout(() => reject(new LaneFault('window-timeout')), this.stallMs);
       });
     } finally {
-      observeTiming(timings.downCredit, Date.now() - started);
       clearTimeout(timer);
       this.creditWake = null;
     }
     this.assertLive();
-  }
-
-  recordForwarded(size) {
-    this.forwardedUpstream += size;
-    if (this.responseAt !== null && this.forwardedUpstream > this.responseOffset && !this.businessForwarded) {
-      this.businessForwarded = true;
-      observeTiming(timings.businessForwarded, Date.now() - this.openedAt);
-    }
-    if (this.firstForwarded) return;
-    this.firstForwarded = true;
-    observeTiming(timings.firstForwarded, Date.now() - this.openedAt);
   }
 
   async pumpDown() {
@@ -2021,9 +1903,7 @@ class Lane {
                 const minimum = Math.min(remaining, DOWN_FRAME) + 8;
                 const available = SOCKET_BUFFER - (nativeBufferedAmount(this.socket) ?? 0);
                 if (available < minimum) {
-                  const started = Date.now();
-                  try { await this.drain(this.socket, minimum); }
-                  finally { observeTiming(timings.downSocket, Date.now() - started); }
+                  await this.drain(this.socket, minimum);
                   continue;
                 }
                 let payloadBytes = remaining;
@@ -2038,7 +1918,7 @@ class Lane {
                   encodeDataBatch(this.sid, payload, framedBytes);
                 this.sending -= payloadBytes;
                 this.writeNative(this.socket, message);
-                this.recordForwarded(payloadBytes);
+                this.firstForwarded = true;
                 pos += payloadBytes;
               }
             } finally {
@@ -2128,7 +2008,6 @@ class Lane {
   stop(kind, notify = true) {
     if (this.ended) return;
     this.phase = 'closed';
-    count(kind);
     if (this.responseTimer !== null) {
       if (kind === 'first-response-timeout') this.finishResponse('timeout');
       else if (['tcp-close', 'tcp-read', 'tcp-write', 'tcp-write-timeout', 'kws-close', 'kws-socket', 'kws-frame'].includes(kind)) {
@@ -2170,7 +2049,6 @@ class Lane {
       peer.removeEventListener('error', this.onPeerError);
     }
     this.release();
-    releasedLanes = Math.min(releasedLanes + 1, 0x7fffffff);
     const parentInvalid = kind === 'session-expired' || kind === 'revoked';
     // These close codes carry parent or policy status. A preceding lane CLOSE
     // would make the Bridge detach before it receives the WebSocket close.
@@ -2823,6 +2701,9 @@ function portalLinkActions() {
   });
 }
 
+const bridgeSource = runBridge.toString();
+const portalLinkSource = portalLinkActions.toString();
+
 function htmlResponse(body, csp, permissionsPolicy, { status = 200, form = false, noIndex = form } = {}) {
   return new Response(body, { status, headers: {
     ...noStore,
@@ -2838,7 +2719,7 @@ function htmlResponse(body, csp, permissionsPolicy, { status = 200, form = false
 function bridgeResponse(host, boot, fast) {
   const nonce = b64(random(18));
   const body = '<!doctype html><meta charset="utf-8"><script nonce="' + nonce + '">' +
-    '(' + runBridge.toString() + ')(' + JSON.stringify('https://' + host) + ',' +
+    '(' + bridgeSource + ')(' + JSON.stringify('https://' + host) + ',' +
     JSON.stringify(fast) + ',' + JSON.stringify(boot) + ');</script>';
   return htmlResponse(body, [
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-src 'none'",
@@ -2861,7 +2742,7 @@ function portalDocument(method, title, content, { layout = '', script, clipboard
 </head>
 <body>
 <main class="${layout}">${content}</main>
-${script ? '<script nonce="' + nonce + '">(' + script.toString() + ')();</script>' : ''}
+${script ? '<script nonce="' + nonce + '">(' + script + ')();</script>' : ''}
 </body>
 </html>`;
   const clipboardPolicy = clipboard ? '(self)' : '()';
@@ -2889,7 +2770,7 @@ function portalResponse(method, host, secret) {
     </div>
   </div>
 </section>`;
-  return portalDocument(method, title, content, { script: portalLinkActions, clipboard: true });
+  return portalDocument(method, title, content, { script: portalLinkSource, clipboard: true });
 }
 
 function publicHomeResponse(method) {

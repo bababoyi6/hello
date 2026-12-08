@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCipheriv } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import worker, {
   advanceCounter, configuration, connectKWS, createCTR, encodeFrame, issueToken, makeHead,
   packetSize, readHead, verifyBridge, verifyToken, visitFrames,
@@ -55,6 +56,33 @@ it('allows password setup and keeps portal sessions separate from stable proxy c
   expect(panel).toContain('<title>TG WEB 代理</title>');
   expect(panel).toContain('color-scheme: dark;');
   expect(panel).not.toContain('prefers-color-scheme');
+  const [, nonce, inlineScript] = /<script nonce="([^"]+)">([\s\S]*?)<\/script>/.exec(panel);
+  expect(page.headers.get('Content-Security-Policy')).toContain(`'nonce-${nonce}'`);
+  const link = { textContent: `tg://webproxy?server=${HOST}&secret=${PROXY_SECRET}`, focus: vi.fn() };
+  const feedback = { textContent: '', dataset: {} };
+  const events = {};
+  const copied = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('denied'));
+  const range = { selectNodeContents: vi.fn() };
+  const selection = { removeAllRanges: vi.fn(), addRange: vi.fn() };
+  const reload = vi.fn();
+  const addEventListener = (type, listener) => { events[type] = listener; };
+  runInNewContext(inlineScript, {
+    document: { getElementById: id => ({ link, feedback, copy: { addEventListener } })[id], createRange: () => range },
+    navigator: { clipboard: { writeText: copied } }, window: { getSelection: () => selection },
+    addEventListener, location: { reload },
+  });
+  await events.click();
+  expect(copied).toHaveBeenCalledWith(link.textContent);
+  expect(feedback.textContent).toBe('链接已复制');
+  await events.click();
+  expect(link.focus).toHaveBeenCalledOnce();
+  expect(range.selectNodeContents).toHaveBeenCalledWith(link);
+  expect(selection.addRange).toHaveBeenCalledWith(range);
+  expect(feedback.textContent).toBe('链接已选中，请手动复制');
+  events.pagehide({ persisted: true });
+  events.pageshow({ persisted: true });
+  expect(link.textContent).toBe('');
+  expect(reload).toHaveBeenCalledOnce();
   const rotated = { ...env, p: 'another memorable password' };
   for (const response of await Promise.all([
     manage(env, 'https://other.example.com'),
@@ -167,7 +195,8 @@ it('shows a stable proxy link after signing in with only the password binding', 
 
 it('signs in with only a password when the Worker source has been prepared for the dashboard', async () => {
   const source = readFileSync(new URL('../telegram_webproxy.js', import.meta.url), 'utf8');
-  const prepared = source.replace("const dashboardSeed = '';", "const dashboardSeed = '" + ENV.PORTAL_KEY + "';");
+  const prepared = source.replace(/\bdashboardSeed\s*=\s*(?:''|"")/, 'dashboardSeed=' + JSON.stringify(ENV.PORTAL_KEY));
+  expect(prepared).not.toBe(source);
   expect(prepared).not.toBe(source);
   const { default: dashboard, configuration: dashboardConfiguration } =
     await import(/* @vite-ignore */ 'data:text/javascript;base64,' + Buffer.from(prepared).toString('base64'));
