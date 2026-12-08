@@ -8,15 +8,22 @@ const source = baseline && 'data:text/javascript;base64,' + Buffer.from(baseline
 const { createTCPEngine, encodeFrame, Lane, visitFrames } = await import(source || '../telegram_webproxy.js');
 const size = Number(flag('lanes') ?? 32);
 const seconds = Number(flag('seconds') ?? 60);
+const passOption = flag('passes');
+const passes = passOption === undefined ? null : Number(passOption);
 const fragmentedMedia = process.argv.includes('--fragmented-media');
 assert.ok(Number.isInteger(size) && size >= 2 && size <= 64);
 assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 1800);
+assert.ok(passes === null || Number.isInteger(passes) && passes >= 1 && passes <= 30000);
+assert.ok(passes === null || flag('seconds') === undefined, 'Use either --passes or --seconds');
 
 const groups = [syntheticGroup(), syntheticGroup()];
 for (const group of groups) group.active = 0;
 const jobs = [];
 let transactions = 0, verifiedBytes = 0, recycled = 0, peakBuffered = 0, nextId = 0;
-let peakRSS = process.memoryUsage().rss;
+const initialMemory = process.memoryUsage();
+let peakRSS = initialMemory.rss;
+let peakArrayBuffers = initialMemory.arrayBuffers;
+let peakHeap = initialMemory.heapUsed;
 const cpuStart = process.cpuUsage();
 const started = performance.now();
 
@@ -118,16 +125,20 @@ async function open(index) {
 
 try {
   for (let i = 0; i < size; i++) jobs.push(await open(i));
-  let nextRecycle = started + 5000;
-  for (let pass = 0; performance.now() - started < seconds * 1000; pass++) {
+  const recycleEvery = passes === null ? 5000 : 80;
+  let nextRecycle = passes === null ? started + recycleEvery : recycleEvery;
+  for (let pass = 0; passes === null ? performance.now() - started < seconds * 1000 : pass < passes; pass++) {
     await Promise.all(jobs.map(lane => lane.transfer(pass)));
-    peakRSS = Math.max(peakRSS, process.memoryUsage().rss);
-    if (performance.now() >= nextRecycle) {
+    const memory = process.memoryUsage();
+    peakRSS = Math.max(peakRSS, memory.rss);
+    peakArrayBuffers = Math.max(peakArrayBuffers, memory.arrayBuffers);
+    peakHeap = Math.max(peakHeap, memory.heapUsed);
+    if ((passes === null ? performance.now() : pass + 1) >= nextRecycle) {
       const index = recycled % size;
       await jobs[index].close();
       jobs[index] = await open(index);
       recycled++;
-      nextRecycle += 5000;
+      nextRecycle += recycleEvery;
     }
     await wait(50);
   }
@@ -135,10 +146,19 @@ try {
   await Promise.all(jobs.map(lane => lane.close()));
 }
 assert.ok(groups.every(group => !group.bytes && !group.active));
+if (passes !== null) assert.equal(transactions, passes * size);
+const durationMs = Math.round(performance.now() - started);
 const cpu = process.cpuUsage(cpuStart);
+let memoryAfterGC;
+if (passes !== null && globalThis.gc) {
+  globalThis.gc();
+  const { rss, arrayBuffers, heapUsed } = process.memoryUsage();
+  memoryAfterGC = { rss, arrayBuffers, heapUsed };
+}
 console.log(JSON.stringify({
-  reference: baseline?.id ?? 'working-copy', lanes: size, durationMs: Math.round(performance.now() - started),
+  reference: baseline?.id ?? 'working-copy', lanes: size, durationMs, passes,
   transactions, verifiedBytes, recycled, fragmentedMedia,
-  peakBufferedBytes: peakBuffered, peakRSSBytes: peakRSS, cpuMs: (cpu.user + cpu.system) / 1000,
+  peakBufferedBytes: peakBuffered, peakRSSBytes: peakRSS, peakArrayBufferBytes: peakArrayBuffers,
+  peakHeapBytes: peakHeap, memoryAfterGC, cpuMs: (cpu.user + cpu.system) / 1000,
   finalActiveLanes: 0, finalBufferedBytes: 0,
 }));
