@@ -35,6 +35,8 @@ jobs:
       - run: npm test
       - run: npm run test:runtime
       - run: node scripts/build-release.mjs
+      - name: Verify the downloadable JS matches the build
+        run: node -e "const fs = require('node:fs'); if (!fs.readFileSync('release/telegram_webproxy.js').equals(fs.readFileSync('dist/release/telegram_webproxy.js'))) throw new Error('Update release/telegram_webproxy.js with the freshly built JS')"
       - run: node scripts/test-release.mjs
       - name: Verify bulk and concurrent transfers
         if: runner.os == 'Linux' && github.event_name != 'workflow_dispatch'
