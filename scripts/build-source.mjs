@@ -8,7 +8,7 @@ let source = read('../src/worker.js').replace(localImports, (_, file) => {
   modules.add(file);
   return '';
 });
-// Keep the single-file release readable and preserve the function source used
+// Keep the generated Worker readable and preserve the function source used
 // in Bridge HTML. Only explicit inlining positions in the Worker are expanded.
 source = source.replace(/^\/\* @inline ([a-z-]+\.js) \*\/$/gm, (_, file) => {
   if (!modules.delete(file)) throw new Error('Unexpected module ' + file);

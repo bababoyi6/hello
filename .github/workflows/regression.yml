@@ -34,6 +34,8 @@ jobs:
       - run: node --check telegram_webproxy.js
       - run: npm test
       - run: npm run test:runtime
+      - run: node scripts/build-release.mjs
+      - run: node scripts/test-release.mjs
       - name: Verify bulk and concurrent transfers
-        if: runner.os == 'Linux'
-        run: node --expose-gc benchmarks/transport.mjs --quick --sizes --concurrent --verify --tcp '--only=分片媒体上传,32 Lane 混合传输'
+        if: runner.os == 'Linux' && github.event_name != 'workflow_dispatch'
+        run: node --expose-gc benchmarks/transport.mjs --quick --sizes --concurrent --verify --tcp --candidate=dist/release/telegram_webproxy.js '--only=分片媒体上传,32 Lane 混合传输'

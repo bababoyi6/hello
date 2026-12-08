@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build:source": "node scripts/build-source.mjs",
+    "build:release": "node scripts/build-release.mjs && node scripts/test-release.mjs && node scripts/bench-release.mjs",
     "test": "vitest run --config vitest.config.js",
     "test:runtime": "npm run build:pages && node scripts/verify-package.mjs && npm run build:workers && node scripts/verify-package.mjs --workers && vitest run --config vitest.workers.config.js",
     "build:pages": "node scripts/build-package.mjs",
@@ -17,6 +18,8 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.4",
+    "acorn": "8.16.0",
+    "terser": "5.46.1",
     "vitest": "4.1.12"
   }
 }

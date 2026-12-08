@@ -7,6 +7,10 @@ on:
         description: Commit SHA or ref such as origin/main
         required: true
         type: string
+      release:
+        description: Compare the single-file release with the baseline
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     env:
       BASELINE_REF: ${{ inputs.baseline }}
     steps:
@@ -30,6 +34,7 @@ jobs:
         with:
           node-version: '24'
       - name: Compare first response, fragmented upload and concurrent relay
+        if: ${{ !inputs.release }}
         shell: bash
         run: |
           baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
@@ -48,3 +53,30 @@ jobs:
           fi
           node --expose-gc benchmarks/transport.mjs --sizes --concurrent --verify "${transport[@]}" \
             '--only=分片媒体上传,32 Lane 混合传输,交互小包' "--against-file=$file"
+      - name: Build the single-file release
+        if: inputs.release
+        run: |
+          npm ci
+          node scripts/build-release.mjs
+      - name: Compare startup and representative transfer workloads
+        if: inputs.release
+        shell: bash
+        run: |
+          baseline=$(git rev-parse --verify --end-of-options "${BASELINE_REF}^{commit}")
+          file="$RUNNER_TEMP/hello-benchmark-baseline.js"
+          git show "$baseline:telegram_webproxy.js" > "$file"
+          release=dist/release/telegram_webproxy.js
+          node benchmarks/startup.mjs --tcp "--against-file=$file" "--candidate=$release"
+          node --expose-gc benchmarks/transport.mjs --sizes --concurrent --verify --tcp --tcp-baseline --rounds=15 \
+            '--only=交互小包,1 KiB 下载,持续下载,持续上传,分片媒体上传,32 Lane 混合传输' \
+            "--against-file=$file" "--candidate=$release"
+          node --expose-gc benchmarks/transport.mjs --sizes --concurrent --verify --tcp --tcp-baseline --rounds=15 \
+            '--only=1 KiB 下载,32 Lane 混合传输' "--against-file=$file" "--candidate=$file"
+      - name: Verify sustained transfer and Lane cleanup
+        if: inputs.release
+        shell: bash
+        run: |
+          file="$RUNNER_TEMP/hello-benchmark-baseline.js"
+          release=dist/release/telegram_webproxy.js
+          node benchmarks/stability.mjs --seconds=120 --lanes=32 --fragmented-media "--against-file=$file"
+          node benchmarks/stability.mjs --seconds=120 --lanes=32 --fragmented-media "--against-file=$release"
