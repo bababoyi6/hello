@@ -111,6 +111,7 @@ class LaneFault extends Error {
 const WINDOW = 4 * MiB;
 const DOWN_FRAME = 64 * KiB;
 const TCP_INITIAL_READ = 8 * KiB;
+const TCP_READ_HEADROOM = 24 * KiB;
 const CRYPT_CHUNK = 512 * KiB;
 const SOCKET_BUFFER = 2 * MiB;
 const LANE_BUFFER_LIMIT = 32 * MiB;
@@ -562,7 +563,7 @@ async function routePortal(request, env, url, host, password) {
       status: 303, headers: { ...noStore, Location: adminPath, 'X-Robots-Tag': 'noindex, nofollow' },
     });
   }
-  return portalResponse(method, host, cfg.secret);
+  return portalResponse(method, host, cfg.secret, Math.max(0, expiry - now()));
 }
 
 async function route(request, env, dial, directTCP) {
@@ -702,9 +703,10 @@ function advanceCounter(counter, blocks) {
 }
 
 function createCTR(rawKey, counter) {
-  const key = subtle.importKey('raw', rawKey, 'AES-CTR', false, ['encrypt']);
+  const pendingKey = subtle.importKey('raw', rawKey, 'AES-CTR', false, ['encrypt']);
+  let key;
   // A lane can close before using every key. The first use still sees a failed import.
-  void key.catch(() => {});
+  void pendingKey.catch(() => {});
   const iv = new Uint8Array(counter);
   const ivLow = view(iv);
   const start = new Uint8Array(16);
@@ -751,8 +753,9 @@ function createCTR(rawKey, counter) {
           input.set(bytes, skip);
         }
       }
+      key ??= await pendingKey;
       const result = new Uint8Array(await subtle.encrypt(
-        { name: 'AES-CTR', counter: start, length: 128 }, await key, input,
+        { name: 'AES-CTR', counter: start, length: 128 }, key, input,
       ));
       exhausted = advanceCounter(iv, blocks);
       remaining = padded - end;
@@ -1038,8 +1041,8 @@ class TCPPeer {
     }
   }
 
-  read(size) {
-    return this.reader.read(new Uint8Array(size));
+  read(size, previous) {
+    return this.reader.read(new Uint8Array(previous?.byteLength === size ? previous : size));
   }
 
   write(bytes) {
@@ -1111,7 +1114,10 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
       return kwsDial(info, signal);
     }
     const route = routes[index];
-    const kwsCandidate = kwsRoutes?.preferences[dcIndex(info)].choice ?? 0;
+    // A cooling preferred endpoint does not rule out the other endpoint.
+    // Leave plan() to the actual dial so we don't advance its sampling twice.
+    const preferred = kwsRoutes?.preferences[dcIndex(info)].choice ?? 0;
+    const kwsCandidate = kwsRoutes && !kwsRoutes.canHedge(info, preferred) ? 1 - preferred : preferred;
     const kws = kwsRoutes?.path(info, kwsCandidate);
     const available = !kws || kwsRoutes.canHedge(info, kwsCandidate);
     const viable = kws && available && kws.response.confident(time);
@@ -1171,6 +1177,7 @@ function selectUpstream(methods, signal, delay) {
   return new Promise((resolve, reject) => {
     const attempts = [new AbortController(), new AbortController()];
     const pending = [false, false];
+    const resumeHedge = [null, null];
     let done = false, fallback = false, reserved = false;
     const timer = delay === null ? null : setTimeout(() => {
       if (parallelBackups >= MAX_PARALLEL_BACKUPS) return;
@@ -1187,6 +1194,7 @@ function selectUpstream(methods, signal, delay) {
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
       if (reserved) parallelBackups--;
+      resumeHedge.fill(null);
       for (const [index, attempt] of attempts.entries()) if (index !== winner) attempt.abort();
       if (!peer) reject(error);
       else resolve(peer);
@@ -1201,9 +1209,13 @@ function selectUpstream(methods, signal, delay) {
     function start(index) {
       pending[index] = true;
       const child = attempts[index].signal;
-      // Once a TCP/KWS hedge exists, KWS may switch endpoints on
-      // failure but cannot open another parallel endpoint.
-      const dial = async () => methods[index](child, () => !pending[1 - index]);
+      // Let KWS retry its deferred hedge as soon as the competing transport fails.
+      const other = 1 - index;
+      const dial = async () => methods[index](child, resume => {
+        if (!pending[other]) return true;
+        resumeHedge[index] = resume;
+        return false;
+      });
       void dial().then(peer => {
         pending[index] = false;
         if (done) releaseSocket(peer);
@@ -1211,8 +1223,19 @@ function selectUpstream(methods, signal, delay) {
       }, error => {
         pending[index] = false;
         if (done) return;
-        if (!fallback) startBackup();
-        else if (!pending[1 - index]) finish(-1, null, error);
+        if (!fallback) {
+          startBackup();
+        } else if (!pending[other]) {
+          finish(-1, null, error);
+        } else {
+          if (reserved) {
+            reserved = false;
+            parallelBackups--;
+          }
+          const resume = resumeHedge[other];
+          resumeHedge[other] = null;
+          resume?.();
+        }
       });
     }
   });
@@ -1244,7 +1267,8 @@ async function attemptKWS(host, attempt, fetcher, timeout, record) {
       return null;
     })]);
     if (!response) return null;
-    if (signal.aborted || response.status !== 101 || !response.webSocket ||
+    // An upgraded connection can close before its response reaches this attempt.
+    if (signal.aborted || response.status !== 101 || !response.webSocket || response.webSocket.readyState >= 2 ||
         response.headers.get('Sec-WebSocket-Protocol') !== 'binary') {
       if (!signal.aborted) {
         record(response.status === 101 ? 'protocol' : 'http');
@@ -1277,14 +1301,16 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
 
   return new Promise((resolve, reject) => {
     let done = false, pending = 0, backupStarted = false, parallel = false;
-    const timer = setTimeout(() => {
+    const timer = setTimeout(tryHedge, backupDelay);
+
+    function tryHedge() {
       if (done || backupStarted || parallelBackups >= MAX_PARALLEL_BACKUPS) return;
-      if (allowHedge && !allowHedge()) return;
       if (router && !router.canHedge(info, order[1])) return;
+      if (allowHedge && !allowHedge(tryHedge)) return;
       parallel = true;
       parallelBackups++;
       startBackup();
-    }, backupDelay);
+    }
 
     const abort = () => finish(-1, null);
     signal.addEventListener('abort', abort, { once: true });
@@ -1344,14 +1370,16 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
   });
 }
 
-function pause(ms, signal) {
+function pause(ms, signal, waiters, threshold) {
   if (signal.aborted) return Promise.resolve();
   return new Promise(resolve => {
     const timer = setTimeout(done, ms);
     signal.addEventListener('abort', done, { once: true });
+    waiters?.set(done, threshold);
     function done() {
       clearTimeout(timer);
       signal.removeEventListener('abort', done);
+      waiters?.delete(done);
       resolve();
     }
   });
@@ -1492,6 +1520,12 @@ class Lane {
           if (!delta) throw new LaneFault('frame');
           this.sending = Math.min(WINDOW, this.sending + delta);
           this.creditWake?.();
+          if (this.clientDrains?.size) {
+            const queued = nativeBufferedAmount(this.socket);
+            for (const [wake, threshold] of this.clientDrains) {
+              if (queued <= threshold) wake();
+            }
+          }
         } else if (type === CLOSE && !length) {
           this.stop('normal', false);
         } else {
@@ -1526,7 +1560,10 @@ class Lane {
       if (remaining <= 0) throw new LaneFault('socket-backpressure');
       delay = progressed ? 8 : Math.min(delay * 2, 32);
       previous = amount;
-      await pause(Math.min(delay, remaining), this.controller.signal);
+      // The client's credit signals consumption. Wake a client writer
+      // when its entire next frame fits, with timer polling as fallback.
+      const waiters = socket === this.socket ? this.clientDrains ??= new Map() : undefined;
+      await pause(Math.min(delay, remaining), this.controller.signal, waiters, threshold);
     }
     this.assertSocket(socket);
   }
@@ -1614,17 +1651,27 @@ class Lane {
 
   async readTCP(peer) {
     let readSize = TCP_INITIAL_READ;
+    let previous;
     try {
       while (!this.ended) {
-        if (!this.sending) await this.waitForCredit();
+        if (!this.sending) {
+          previous = undefined;
+          await this.waitForCredit();
+        }
         if (congested(this.socket, Math.min(DOWN_FRAME, this.sending) + 8)) {
+          previous = undefined;
           await this.drain(this.socket, Math.min(DOWN_FRAME, this.sending) + 8);
         }
         // A BYOB read can neither exceed credit nor allocate an unbounded chunk.
-        const size = Math.min(this.sending, readSize);
+        let size = Math.min(this.sending, readSize);
+        // Leave room for a minimum-size crypto slice and its downstream frame.
+        // Keep the preferred read size so it can recover as sibling lanes drain.
+        while (size > TCP_INITIAL_READ && !this.budget.canHold(size + TCP_READ_HEADROOM)) {
+          size = Math.max(TCP_INITIAL_READ, Math.floor(size / 2));
+        }
         this.budget.hold(size);
         try {
-          const { done, value } = await peer.read(size);
+          const { done, value } = await peer.read(size, previous);
           this.assertLive();
           if (done) {
             this.stop('tcp-close');
@@ -1633,11 +1680,14 @@ class Lane {
           // Increase capacity only when the reader uses the entire buffer.
           if (size === readSize) {
             if (value.byteLength === size) readSize = Math.min(CRYPT_CHUNK, Math.max(DOWN_FRAME, size * 2));
+            else if (value.byteLength < TCP_INITIAL_READ) readSize = TCP_INITIAL_READ;
             else if (size > DOWN_FRAME) readSize = size / 2;
           }
           // The BYOB allocation stays charged until the downlink finishes
           // with the view. Charge only any extra backing bytes in the queue.
           await this.enqueueDown(value, size);
+          // The sequential BYOB reader owns the buffer again after forwarding.
+          previous = readSize === size && value.byteOffset === 0 ? value.buffer : undefined;
         } finally {
           this.budget.release(size);
         }
@@ -1712,17 +1762,19 @@ class Lane {
     this.assertLive();
     const peer = this.peer;
     let wire;
-    // A single native call needs at most the previous output + chunk reserve
-    // up to 512 KiB. Bigger packets keep bounded padding scratch space.
-    const large = bytes.length > CRYPT_CHUNK;
-    const reserve = large ? bytes.length + 512 * KiB + 64 : 2 * (bytes.length + 32);
+    // Bound padding and result scratch independently of packet size.
+    const chunked = bytes.length > CRYPT_CHUNK;
+    const reserve = 2 * (Math.min(bytes.length, CRYPT_CHUNK) + 32);
     this.budget.hold(reserve);
     try {
-      if (large) {
-        wire = new Uint8Array(bytes.length);
-        for (let offset = 0; offset < bytes.length; offset += BULK_PACK) {
-          wire.set(await this.peerWrite(bytes.subarray(offset, offset + BULK_PACK)), offset);
+      if (chunked) {
+        // Only consumed plaintext is overwritten. Its private storage stays
+        // charged by feed() or PacketAssembly until this send settles.
+        wire = bytes;
+        for (let offset = 0; offset < bytes.length; offset += CRYPT_CHUNK) {
+          const encrypted = await this.peerWrite(bytes.subarray(offset, offset + CRYPT_CHUNK));
           this.assertLive();
+          wire.set(encrypted, offset);
         }
       } else {
         wire = await this.peerWrite(bytes, ownsPadding);
@@ -1865,7 +1917,15 @@ class Lane {
       while (!this.ended && this.down.length) {
         let item = this.down.take();
         let bytes = item.data, copy = 0;
-        const length = bytes.length + this.down.prefixBytes(packLimit(bytes.length) - bytes.length);
+        let length = bytes.length;
+        if (this.down.length && this.sending > length) {
+          // Coalesce only data already waiting, never delay the first bytes.
+          const cap = length >= 16 * KiB && length < DOWN_FRAME ? DOWN_FRAME : packLimit(length);
+          const ready = this.down.prefixBytes(Math.min(this.sending, cap) - length);
+          const batch = length + ready;
+          // Allow for the copy, crypto scratch and a framed socket write.
+          if (ready && this.budget.canHold(6 * batch + 128 + 8 * Math.ceil(batch / DOWN_FRAME))) length = batch;
+        }
         try {
           if (length !== bytes.length) {
             this.budget.hold(length);
@@ -1885,7 +1945,21 @@ class Lane {
           }
           for (let offset = 0; offset < length;) {
             if (!this.sending) await this.waitForCredit();
-            const size = Math.min(this.sending, CRYPT_CHUNK, length - offset);
+            let size = Math.min(this.sending, CRYPT_CHUNK, length - offset);
+            // Under shared memory pressure, retain room for both crypto
+            // stages and the framed socket write. Prefer full frames.
+            while (size > 4 * KiB && !this.budget.canHold(
+              5 * size + 128 + 8 * Math.ceil(size / DOWN_FRAME),
+            )) {
+              size = size > DOWN_FRAME ? Math.max(DOWN_FRAME, Math.floor(size / (2 * DOWN_FRAME)) * DOWN_FRAME) :
+                Math.max(4 * KiB, Math.floor(size / 2));
+            }
+            // TCP already checks the client buffer before reading. For KWS,
+            // wait before allocating crypto scratch when even one frame cannot fit.
+            if (!this.directTCP && size >= DOWN_FRAME && congested(this.socket, DOWN_FRAME + 8)) {
+              await this.drain(this.socket, DOWN_FRAME + 8);
+              continue;
+            }
             const reserve = 4 * (size + 32);
             this.budget.hold(reserve);
             try {
@@ -1908,7 +1982,8 @@ class Lane {
                 this.assertSocket(this.socket);
                 const remaining = wire.length - pos;
                 const minimum = Math.min(remaining, DOWN_FRAME) + 8;
-                const available = SOCKET_BUFFER - (nativeBufferedAmount(this.socket) ?? 0);
+                const queued = nativeBufferedAmount(this.socket) ?? null;
+                const available = SOCKET_BUFFER - (queued ?? 0);
                 if (available < minimum) {
                   await this.drain(this.socket, minimum);
                   continue;
@@ -1924,7 +1999,7 @@ class Lane {
                 const message = payloadBytes <= DOWN_FRAME ? encodeFrame(DATA, this.sid, payload) :
                   encodeDataBatch(this.sid, payload, framedBytes);
                 this.sending -= payloadBytes;
-                this.writeNative(this.socket, message);
+                this.writeNative(this.socket, message, queued);
                 this.firstForwarded = true;
                 pos += payloadBytes;
               }
@@ -1994,10 +2069,9 @@ class Lane {
     }, Math.min(delay, Math.max(0, deadline - Date.now())));
   }
 
-  writeNative(socket, payload) {
+  writeNative(socket, payload, queued = nativeBufferedAmount(socket) ?? null) {
     const side = socket === this.socket ? 0 : 1;
-    const queued = nativeBufferedAmount(socket);
-    if (queued === undefined) {
+    if (queued === null) {
       if (this.nativeBytes[side]) throw new LaneFault('socket-buffer-unavailable');
       socket.send(payload);
       return;
@@ -2076,6 +2150,7 @@ function runBridge(origin, fast, bootstrap) {
   const lifetime = new AbortController();
   const rejected = Symbol();
   const maxQueued = 32 * 1024 * 1024;
+  const socketBufferLimit = 2 * 1024 * 1024;
   const startMs = 12000, firstUpgradeMs = 5500, firstUploadMs = 5500;
   // Include TCP fallback + KWS dialing + the maximum learned response window.
   // Worker-side failures still close ordinary silent upstreams after 5 seconds.
@@ -2084,7 +2159,7 @@ function runBridge(origin, fast, bootstrap) {
   try { history.replaceState(null, '', location.pathname); } catch {}
   let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
   let startupDeadline = 0, startupTimer;
-  let ticket = '', grant = '', until = 0, renewal;
+  let ticket = '', grant = '', until = 0, wallUntil = 0, renewal;
   let pendingBytes = 0, pendingItems = 0, bufferedUpperBound = 0;
   let trafficTimer = null, sentBytes = 0, receivedBytes = 0;
 
@@ -2163,7 +2238,7 @@ function runBridge(origin, fast, bootstrap) {
     for (const lane of lanes.values()) finish(lane, false);
     used.clear();
     try { port?.close(); } catch {}
-    if (ticket && performance.now() < until) {
+    if (ticket && ticketRemaining() > 0) {
       try {
         fetch(origin + '/api/v1/session', {
           method: 'DELETE', keepalive: true, mode: 'same-origin', credentials: 'omit',
@@ -2267,6 +2342,12 @@ function runBridge(origin, fast, bootstrap) {
     if (!tokenPattern.test(next ?? '') || !Number.isInteger(ttl) || ttl < 1 || ttl > 300) throw Error();
     ticket = next;
     until = performance.now() + 1000 * ttl;
+    wallUntil = Date.now() + 1000 * ttl;
+  }
+
+  function ticketRemaining() {
+    // Sleep can pause one clock. A wall clock adjustment must never extend a ticket.
+    return Math.min(until - performance.now(), wallUntil - Date.now());
   }
 
   async function currentTicket() {
@@ -2283,7 +2364,7 @@ function runBridge(origin, fast, bootstrap) {
     return renewal;
   }
 
-  function socketBuffer(socket) {
+  function socketBuffer(socket, fallback = 0) {
     if (!socket) return 0;
     try {
       const amount = socket.bufferedAmount;
@@ -2291,7 +2372,7 @@ function runBridge(origin, fast, bootstrap) {
     } catch {}
     // Some WebViews report an invalid value. Keep sampling in those runtimes.
     bufferedUpperBound = Infinity;
-    return 0;
+    return fallback;
   }
 
   function setFirstDeadline(lane, delay) {
@@ -2300,9 +2381,18 @@ function runBridge(origin, fast, bootstrap) {
     lane.firstTimer = setTimeout(() => laneFailed(lane), delay);
   }
 
-  function flush(lane) {
+  function flush(lane, onCredit = false) {
     const ws = lane.socket;
-    if (closed || lane.done || ws?.readyState !== WebSocket.OPEN || lane.timer) return;
+    if (closed || lane.done || ws?.readyState !== WebSocket.OPEN) return;
+    let bufferedAtWake;
+    if (lane.timer) {
+      // Only bypass a buffer retry. Keep the yield between full send batches.
+      if (!onCredit || !lane.stallDelay) return;
+      bufferedAtWake = socketBuffer(ws, Infinity);
+      if (bufferedAtWake > socketBufferLimit - lane.queue[lane.head].byteLength) return;
+      clearTimeout(lane.timer);
+      lane.timer = 0;
+    }
     if (lane.firstDeadline && performance.now() >= lane.firstDeadline) {
       laneFailed(lane);
       return;
@@ -2310,11 +2400,12 @@ function runBridge(origin, fast, bootstrap) {
     let progressed = false;
     for (let sends = 0; lane.head < lane.queue.length && sends < 64; sends++) {
       const first = lane.queue[lane.head];
-      const buffered = socketBuffer(ws);
-      if (buffered > 2097152 - first.byteLength) break;
+      const buffered = bufferedAtWake ?? socketBuffer(ws);
+      bufferedAtWake = undefined;
+      if (buffered > socketBufferLimit - first.byteLength) break;
       let length = first.byteLength, last = lane.head + 1;
       while (last < lane.queue.length && length + lane.queue[last].byteLength <= 32768 &&
-             buffered + length + lane.queue[last].byteLength <= 2097152) {
+             buffered + length + lane.queue[last].byteLength <= socketBufferLimit) {
         length += lane.queue[last++].byteLength;
       }
       let data = first;
@@ -2351,7 +2442,7 @@ function runBridge(origin, fast, bootstrap) {
       lane.head = 0;
     }
     const buffered = socketBuffer(ws);
-    const blocked = buffered > 2097152 - lane.queue[lane.head].byteLength;
+    const blocked = buffered > socketBufferLimit - lane.queue[lane.head].byteLength;
     // The native queue can drain without enough room for the next frame.
     const stalled = blocked && !progressed && !(buffered < lane.lastBuffered) ? lane.stalled : undefined;
     lane.lastBuffered = blocked ? buffered : undefined;
@@ -2372,7 +2463,7 @@ function runBridge(origin, fast, bootstrap) {
     if (lane.opening || lane.done || closed) return;
     lane.opening = true;
     try {
-      const auth = until - performance.now() > 10000 ? ticket : await currentTicket();
+      const auth = ticketRemaining() > 10000 ? ticket : await currentTicket();
       if (closed || lane.done) return;
       if (!auth) { laneFailed(lane); return; }
       const upgradeMs = delivered ? 8000 : firstUpgradeMs;
@@ -2382,6 +2473,10 @@ function runBridge(origin, fast, bootstrap) {
       const handshakeDeadline = performance.now() + handshakeMs;
       const protocol = 'tproxy-lane-v1.' + auth + '.' + lane.id;
       const ws = lane.socket = new WebSocket(WS, protocol);
+      // A queued first packet can already be timing a ticket renewal.
+      // While CONNECTING only the bounded handshake timer owns this wait.
+      clearTimeout(lane.firstTimer);
+      lane.firstDeadline = 0;
       ws.binaryType = 'arraybuffer';
       lane.handshake = setTimeout(() => {
         if (!lane.done && lane.socket === ws && !lane.opened) laneFailed(lane);
@@ -2396,19 +2491,20 @@ function runBridge(origin, fast, bootstrap) {
           clearTimeout(startupTimer);
           startupDeadline = 0;
         }
+        if (lane.firstBusinessEnd) setFirstDeadline(lane, firstUploadMs);
         try { flush(lane); } catch { laneFailed(lane); }
       };
       ws.onmessage = event => {
         if (closed || lane.done || lane.socket !== ws) return;
         try {
-          let ended = false, hasData = false;
+          let ended = false, hasData = false, hasCredit = false;
           let boundaries;
           eachFrame(event.data, (type, id, length, start, end, view) => {
             if (id !== lane.id || ended) throw Error();
             if (port.postFrames && (start || end < event.data.byteLength)) (boundaries ??= []).push(end);
             if (type === 3 && !length) ended = true;
             else if (type === 2 && length) hasData = true;
-            else if (type === 4 && length === 4 && view.getUint32(start + 8)) return;
+            else if (type === 4 && length === 4 && view.getUint32(start + 8)) hasCredit = true;
             else throw Error();
           });
           if (lane.firstDeadline && performance.now() >= lane.firstDeadline) {
@@ -2424,6 +2520,9 @@ function runBridge(origin, fast, bootstrap) {
             lane.firstDeadline = lane.firstBusinessEnd = 0;
           }
           if (ended) laneFailed(lane, true);
+          else if (hasCredit && lane.timer) {
+            try { flush(lane, true); } catch { laneFailed(lane); }
+          }
         } catch { fail(); }
       };
       ws.onclose = event => {
@@ -2487,7 +2586,7 @@ function runBridge(origin, fast, bootstrap) {
         try { flush(lane); } catch { laneFailed(lane); }
       }
       // An open WebSocket can still have bytes parked in its local send queue.
-      if (!lane.done && lane.firstBusinessEnd && !lane.firstDeadline) {
+      if (!lane.done && (!lane.socket || lane.opened) && lane.firstBusinessEnd && !lane.firstDeadline) {
         setFirstDeadline(lane, firstUploadMs);
       }
     }
@@ -2709,11 +2808,23 @@ input[aria-invalid=true] { border-color: var(--danger); }
 function portalLinkActions() {
   const link = document.getElementById('link');
   const feedback = document.getElementById('feedback');
-  document.getElementById('copy').addEventListener('click', async () => {
+  const copy = document.getElementById('copy');
+  // Count from navigation start so transport time cannot extend the display.
+  const limit = Number(link.dataset.ttl) * 1000;
+  function expire() {
+    conceal();
+    feedback.textContent = '登录已过期，请刷新页面重新登录。';
+  }
+  setTimeout(expire, Math.max(0, limit - performance.now()));
+  copy.addEventListener('click', async () => {
+    if (copy.disabled || document.hidden) return;
+    if (performance.now() >= limit) return expire();
     try {
       await navigator.clipboard.writeText(link.textContent);
+      if (copy.disabled) return;
       feedback.textContent = '链接已复制';
     } catch {
+      if (copy.disabled) return;
       link.focus();
       const selection = window.getSelection();
       if (!selection) {
@@ -2729,13 +2840,23 @@ function portalLinkActions() {
       feedback.dataset.result = '';
     }
   });
-  addEventListener('pagehide', event => {
+  function conceal() {
+    copy.disabled = true;
+    link.textContent = '';
     feedback.textContent = '';
-    if (event.persisted) link.textContent = '';
-  });
+  }
+  let reloading = false;
+  function refresh() {
+    if (!copy.disabled || document.hidden || reloading) return;
+    reloading = true;
+    location.reload();
+  }
+  addEventListener('pagehide', conceal);
   addEventListener('pageshow', event => {
-    if (event.persisted) location.reload();
+    if (event.persisted) refresh();
   });
+  addEventListener('visibilitychange', () => document.hidden ? conceal() : refresh());
+  if (document.hidden) conceal();
 }
 
 const bridgeSource = runBridge.toString();
@@ -2787,7 +2908,7 @@ ${script ? '<script nonce="' + nonce + '">(' + script + ')();</script>' : ''}
     { status, form: true });
 }
 
-function portalResponse(method, host, secret) {
+function portalResponse(method, host, secret, remainingSeconds) {
   const title = 'TG WEB 代理';
   const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
   const content = `<header class="toolbar">
@@ -2800,7 +2921,7 @@ function portalResponse(method, host, secret) {
 <section class="settings" aria-labelledby="proxy-link">
   <h2 class="proxy-heading" id="proxy-link">代理链接</h2>
   <div>
-    <code class="link-field" id="link" tabindex="0" aria-labelledby="proxy-link">${link}</code>
+    <code class="link-field" id="link" tabindex="0" aria-labelledby="proxy-link" data-ttl="${remainingSeconds}">${link}</code>
     <div class="link-actions">
       <button class="primary" type="button" id="copy">一键复制</button>
       <p class="link-note" id="feedback" role="status">请妥善保管此链接。</p>
