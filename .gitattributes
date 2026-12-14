@@ -1,0 +1,3 @@
+experiments/*.patch whitespace=-blank-at-eol
+/telegram_webproxy.js text eol=lf
+/release/telegram_webproxy.js text eol=lf

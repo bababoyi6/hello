@@ -1,0 +1,20 @@
+{
+  "name": "cf-workers-tgproxy",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:source": "node scripts/build-source.mjs",
+    "build:release": "npm run build:source && node scripts/build-release.mjs --check"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.4",
+    "acorn": "8.16.0",
+    "miniflare": "5.20261203.0-beta",
+    "terser": "5.51.4",
+    "vitest": "4.1.12"
+  }
+}
